@@ -13,7 +13,7 @@ javascript:(function(){
  * Reuse responsive class decisions within each synchronous CSS-rule pass.
  */
 const SCRIPT_NAME = 'img view b64';
-const SCRIPT_REV = '3.0.9';
+const SCRIPT_REV = '3.0.10';
 const BLANK_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
 const RUN_TOKEN = SCRIPT_NAME + ':' + SCRIPT_REV + ':' + Date.now() + ':' + Math.random();
 
@@ -121,6 +121,9 @@ const state = {
   },
   thumb: {
     observer: null,
+    scanRaf: null,
+    kickScanRaf: null,
+    touchTracks: new Set(),
     queuePri: [],
     queue: [],
     queuePriHead: 0,
@@ -627,6 +630,15 @@ function cleanupExternalRootDom(root, reason) {
 function cleanupUi() {
   if (state.ui.disposed) return;
   state.ui.disposed = true;
+  for (const clear of state.thumb.touchTracks) {
+    try { clear(); } catch (e) {}
+  }
+  state.thumb.touchTracks.clear();
+  for (const key of ['scanRaf','kickScanRaf']) {
+    const id = state.thumb[key];
+    state.thumb[key] = null;
+    try { if (id !== null) cancelAnimationFrame(id); } catch (e) {}
+  }
   state.items.visualGroups.length=0;
   state.items.visualCount=0;
   state.items.visualCanvas=null;
@@ -2261,8 +2273,15 @@ function refreshMediaOrder(item,cache) {
   if (el && el.isConnected && el.ownerDocument === document) item.__orderPath = mediaOrderPath(el,cache);
 }
 
-function compareMediaOrder(a,b) {
-  return compareOrderPath(a.__pageRank || pageOrderRank(a.__orderPage || a.pageUrl),b.__pageRank || pageOrderRank(b.__orderPage || b.pageUrl)) ||
+function mediaPageRank(item, ranks) {
+  const url = item.__orderPage || item.pageUrl;
+  if (!ranks) return pageOrderRank(url);
+  if (!ranks.has(url)) ranks.set(url, pageOrderRank(url));
+  return ranks.get(url);
+}
+
+function compareMediaOrder(a,b,ranks) {
+  return compareOrderPath(mediaPageRank(a,ranks),mediaPageRank(b,ranks)) ||
     (a.__orderPage === b.__orderPage ? 0 : String(a.__orderPage).localeCompare(String(b.__orderPage))) ||
     compareOrderPath(a.__orderPath || [],b.__orderPath || []) || (a.index ?? Number.MAX_SAFE_INTEGER)-(b.index ?? Number.MAX_SAFE_INTEGER);
 }
@@ -2286,18 +2305,22 @@ function keepEarlierMediaOrder(existing,item) {
 function syncMediaOrder() {
   if (!state.items.orderDirty || !state.ui.grid || state.ui.disposed) return;
   state.items.orderDirty=false;
-  const cache=new WeakMap();
-  const cards=state.items.list.filter(it=>it.card && it.card.parentNode===state.ui.grid);
-  for (const it of cards) {
-    refreshMediaOrder(it,cache);
-    it.__pageRank=pageOrderRank(it.__orderPage || it.pageUrl);
-  }
-  cards.sort((a,b)=>compareMediaOrder(a.__visualOrder || a,b.__visualOrder || b) || a.index-b.index);
-  let cursor=state.ui.grid.firstElementChild;
-  for (const it of cards) {
-    if (it.card===cursor) cursor=cursor.nextElementSibling;
-    else state.ui.grid.insertBefore(it.card,cursor);
-    delete it.__pageRank;
+  try {
+    const cache=new WeakMap();
+    const cards=state.items.list.filter(it=>it.card && it.card.parentNode===state.ui.grid);
+    for (const it of cards) refreshMediaOrder(it,cache);
+    // Rank the actual comparison operands, including off-grid visual anchors.
+    // Do not refresh off-grid paths or retain ranks across crawl updates.
+    const ranks=new Map();
+    cards.sort((a,b)=>compareMediaOrder(a.__visualOrder || a,b.__visualOrder || b,ranks) || a.index-b.index);
+    let cursor=state.ui.grid.firstElementChild;
+    for (const it of cards) {
+      if (it.card===cursor) cursor=cursor.nextElementSibling;
+      else state.ui.grid.insertBefore(it.card,cursor);
+    }
+  } catch (e) {
+    state.items.orderDirty=true;
+    throw e;
   }
 }
 
@@ -5409,9 +5432,9 @@ function initThumbLoader() {
   state.thumb.uiFlushScheduled = false;
 
   const root = state.ui.grid;
-  let scheduled = false;
   const scan = function() {
-    scheduled = false;
+    state.thumb.scanRaf = null;
+    if (state.ui.disposed) return;
     const grid = state.ui.grid;
     if (!grid) return;
     const rect = grid.getBoundingClientRect();
@@ -5429,16 +5452,14 @@ function initThumbLoader() {
     }
   };
   const schedule = function() {
-    if (scheduled) return;
-    scheduled = true;
-    requestAnimationFrame(scan);
+    if (state.ui.disposed || state.thumb.scanRaf !== null) return;
+    state.thumb.scanRaf = requestAnimationFrame(scan);
   };
-  let kickScheduled = false;
   const kickScanNow = function() {
-    if (kickScheduled) return;
-    kickScheduled = true;
-    requestAnimationFrame(function() {
-      kickScheduled = false;
+    if (state.ui.disposed || state.thumb.kickScanRaf !== null) return;
+    state.thumb.kickScanRaf = requestAnimationFrame(function() {
+      state.thumb.kickScanRaf = null;
+      if (state.ui.disposed) return;
       const obs = state.thumb ? state.thumb.observer : null;
       if (!obs) return;
       let entries = [];
@@ -5472,6 +5493,7 @@ function initThumbLoader() {
       const ioMargin = getThumbIoRootMarginPx();
       const ioRootMargin = ioMargin ? (ioMargin + 'px 0px ' + ioMargin + 'px 0px') : '0px 0px';
       state.thumb.observer = new IntersectionObserver(function(entries) {
+        if (state.ui.disposed) return;
         entries.forEach(function(entry) {
           if (!entry) return;
           const card = entry.target;
@@ -6511,10 +6533,11 @@ function createCard(item) {
     return false;
   };
   const clearThumbTouchTrack = function() {
-    window.removeEventListener('touchmove', onThumbTouchMoveCapture, true);
-    window.removeEventListener('touchend', onThumbTouchEndCapture, true);
-    window.removeEventListener('touchcancel', onThumbTouchCancelCapture, true);
+    state.thumb.touchTracks.delete(clearThumbTouchTrack);
     thumbTouchActive = false;
+    try { window.removeEventListener('touchmove', onThumbTouchMoveCapture, true); } catch (e) {}
+    try { window.removeEventListener('touchend', onThumbTouchEndCapture, true); } catch (e) {}
+    try { window.removeEventListener('touchcancel', onThumbTouchCancelCapture, true); } catch (e) {}
     thumbTouchId = -1;
     thumbTouchMoved = false;
     thumbStartX = 0;
@@ -6550,6 +6573,7 @@ function createCard(item) {
     clearThumbTouchTrack();
   };
   thumb.addEventListener('touchstart', function(ev) {
+    if (state.ui.disposed) return;
     const t = ev.changedTouches && ev.changedTouches[0];
     if (!t) return;
     clearThumbTouchTrack();
@@ -6560,9 +6584,12 @@ function createCard(item) {
     thumbStartY = t.clientY;
     thumbStartGridScrollTop = readGridScrollTop();
     thumbStartWindowScrollY = readWindowScrollY();
-    window.addEventListener('touchmove', onThumbTouchMoveCapture, { capture: true, passive: true });
-    window.addEventListener('touchend', onThumbTouchEndCapture, { capture: true, passive: false });
-    window.addEventListener('touchcancel', onThumbTouchCancelCapture, { capture: true, passive: true });
+    state.thumb.touchTracks.add(clearThumbTouchTrack);
+    try {
+      window.addEventListener('touchmove', onThumbTouchMoveCapture, { capture: true, passive: true });
+      window.addEventListener('touchend', onThumbTouchEndCapture, { capture: true, passive: false });
+      window.addEventListener('touchcancel', onThumbTouchCancelCapture, { capture: true, passive: true });
+    } catch (e) { clearThumbTouchTrack(); }
   }, { passive: true });
   thumb.addEventListener('click', function(ev) {
     const now = Date.now();
@@ -7207,6 +7234,7 @@ function buildLightboxList() {
 }
 
 function openLightboxById(id) {
+  if (state.ui.disposed || !state.ui.grid) return;
   buildLightboxList();
   const idx = state.lb.list.findIndex(function(it) { return it && it.id === id; });
   if (idx < 0) return;
@@ -9286,26 +9314,22 @@ function getDisplayUrl(item) {
 }
 
 function decodeWithTimeout(img, ms) {
-  if (!img || typeof img.decode !== 'function') return Promise.resolve(false);
-  const timeoutMs = typeof ms === 'number' ? ms : 0;
-  let settled = false;
   return new Promise(function(resolve) {
-    const t = setTimeout(function() {
+    let settled = false;
+    let timer = null;
+    const settle = function(ok) {
       if (settled) return;
       settled = true;
-      resolve(false);
-    }, timeoutMs);
-    img.decode().then(function() {
-      if (settled) return;
-      settled = true;
-      clearTimeout(t);
-      resolve(true);
-    }).catch(function() {
-      if (settled) return;
-      settled = true;
-      clearTimeout(t);
-      resolve(false);
-    });
+      try { if (timer !== null) clearTimeout(timer); } catch (e) {}
+      resolve(ok);
+    };
+    try {
+      if (!img || typeof img.decode !== 'function') return settle(false);
+      timer = setTimeout(function() { settle(false); }, typeof ms === 'number' ? ms : 0);
+      const decoding = img.decode();
+      if (!decoding || typeof decoding.then !== 'function') return settle(false);
+      decoding.then(function() { settle(true); }, function() { settle(false); });
+    } catch (e) { settle(false); }
   });
 }
 
