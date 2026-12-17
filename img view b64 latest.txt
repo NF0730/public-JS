@@ -13,7 +13,7 @@ javascript:(function(){
  * Reuse responsive class decisions within each synchronous CSS-rule pass.
  */
 const SCRIPT_NAME = 'img view b64';
-const SCRIPT_REV = '3.0.13';
+const SCRIPT_REV = '3.0.14';
 const BLANK_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
 const RUN_TOKEN = SCRIPT_NAME + ':' + SCRIPT_REV + ':' + Date.now() + ':' + Math.random();
 
@@ -37,7 +37,7 @@ const state = {
     nextId: 1,
     orderDirty: false,
     orderSources: new WeakMap(),
-    xOrderRefs: null,
+    embedOrderRefs: null,
     liveImageVisibility: new Map(),
     liveVisibilityDirty: false,
     visualGroups: [],
@@ -940,7 +940,7 @@ function initCfg() {
     moMaxMutations: 80,
     moBatchRoots: false,
     moObserveAttributes: true,
-    moAttrFilter: ['src','srcset','data-src','data-srcset','href','style','class','poster','data-poster','data-thumbnail','data-thumb','data-preview-image','data-lazy-src','hidden','data-id'],
+    moAttrFilter: ['src','srcset','data-src','data-srcset','href','style','class','poster','data-poster','data-thumbnail','data-thumb','data-preview-image','data-lazy-src','hidden','data-id','data-href'],
     wdEnabled: true,
     wdTickMs: 1200,
     wdStallMsThumb: 9000,
@@ -1031,7 +1031,7 @@ function initLogger() {
       'error: ' + state.items.errorCount,
       'filter: ' + (state.filter && state.filter.key ? state.filter.key : ''),
       'hidden_reason: ' + (reasonSummary || '(none)')
-    ].join('\n');
+    ].concat(state.log.unresolvedShort ? ['短縮URL未解決: '+Array.from(state.log.unresolvedShort).join(', ')] : []).join('\n');
     const ring = state.log.ring.length ? state.log.ring.join('\n') : '(none)';
     const list = getVisibleItems(60);
     const listText = list.length ? list.map(function(u, i) { return (i + 1) + '. ' + u; }).join('\n') : '(none)';
@@ -1200,6 +1200,24 @@ function getMediaDocumentBase(doc, fallback) {
   return tag ? (resolveMediaReference(tag.getAttribute('href'), base) || base) : base;
 }
 
+// Short codes are opaque, not player IDs. The article crawler is not a
+// cross-origin redirect resolver. Never forward query parameters or log codes.
+function shortVideoHost(host) {
+  return host==='fb.watch' || host==='vm.tiktok.com';
+}
+function noteUnresolvedShortVideo(raw) {
+  const match=/^https:\/\/(fb\.watch|vm\.tiktok\.com)\/[a-z0-9_-]{1,128}\/?$/i.exec(String(raw).trim());
+  if (!match) return;
+  const provider=match[1].toLowerCase()==='fb.watch' ? 'FB' : 'TT';
+  const seen=state.log.unresolvedShort || (state.log.unresolvedShort=new Set());
+  if (seen.has(provider)) return;
+  seen.add(provider);
+  state.log.push('embed',provider+' 短縮URL未解決（転送先未確認）');
+}
+function isVimeoHost(host) {
+  return host==='vimeo.com' || host==='www.vimeo.com' || host==='player.vimeo.com';
+}
+
 function normalizeUrl(raw, base, providerPost) {
   if (!raw) return null;
   const s = String(raw).trim();
@@ -1215,7 +1233,7 @@ function normalizeUrl(raw, base, providerPost) {
     return null;
   }
   // A verified post may itself link elsewhere. Its query is not a redirect.
-  const unwrapKeys = providerPost ? [] : ['url', 'u', 'img', 'image', 'media'];
+  const unwrapKeys = providerPost || isVimeoHost(u.hostname) || shortVideoHost(u.hostname) ? [] : ['url', 'u', 'img', 'image', 'media'];
   let unwrapped = '';
   for (let i = 0; i < unwrapKeys.length; i += 1) {
     const key = unwrapKeys[i];
@@ -1250,6 +1268,12 @@ function normalizeUrl(raw, base, providerPost) {
   if (!/^https?:$/.test(u.protocol)) return null;
   u.hash = '';
   const sourceAbs = u.href;
+  // Vimeo's h is identity, not height. Preserve even malformed/repeated
+  // values so a second parse cannot silently turn a private URL public.
+  if (isVimeoHost(u.hostname) || shortVideoHost(u.hostname)) {
+    const vimeoVideo=isVimeoHost(u.hostname) && /^\/(?:video\/)?\d+(?:\/|$)/.test(u.pathname);
+    return {abs:sourceAbs,canon:sourceAbs,groupKey:sourceAbs,host:u.hostname,sourceAbs,vimeoVideo};
+  }
   let host = u.hostname.toLowerCase();
   if (host === 'livedoor.sp.blogimg.jp') {
     host = 'livedoor.blogimg.jp';
@@ -2488,10 +2512,14 @@ function displayOrder(it) {
   return it.__displayOrder || it;
 }
 
+function hasReplaceableEmbedSource(item) {
+  return item.embedType==='X' || item.embedType==='FB' || item.embedType==='NICO';
+}
+
 function keepEarlierMediaOrder(existing,item) {
   if (!existing.__orderPath || !item.__orderPath) return;
   if (existing.kind==='img' && item.kind==='img') rememberOrderSources(existing,item);
-  if (existing.embedType==='X' && item.embedType==='X') {
+  if (hasReplaceableEmbedSource(existing) && existing.embedType===item.embedType) {
     // A hidden fallback must not move the visible widget. Keep both live
     // positions during the brief overlap, not the detached quote's old path.
     if (!existing.__allHidden && item.__allHidden) return;
@@ -2506,13 +2534,14 @@ function keepEarlierMediaOrder(existing,item) {
     }
     if (!existing.__allHidden && (existing.__orderRef || item.__orderRef) &&
         (!existing.__orderRef || !item.__orderRef || existing.__orderRef.deref()!==item.__orderRef.deref())) {
-      const refs=state.items.xOrderRefs || (state.items.xOrderRefs=new WeakSet());
+      const refs=state.items.embedOrderRefs || (state.items.embedOrderRefs=new WeakSet());
       for (const source of [existing,item]) {
         const node=source.__orderRef && source.__orderRef.deref();
         if (!node || refs.has(node)) continue;
         refs.add(node);
-        const quote=node.closest('blockquote.twitter-tweet');
-        if (quote) refs.add(quote);
+        const wrapper=existing.embedType==='X' ? node.closest('blockquote.twitter-tweet') :
+          existing.embedType==='FB' ? node.closest('div.fb-video') : node.parentElement;
+        if (wrapper) refs.add(wrapper);
       }
       rememberOrderSources(existing,item);
       const positions=state.items.orderSources.get(existing);
@@ -2542,7 +2571,7 @@ function syncMediaOrder() {
     const cards=state.items.list.filter(it=>it.card && it.card.parentNode===state.ui.grid);
     for (const it of cards) {
       refreshMediaOrder(it,cache);
-      if (!state.crawl.linkSlots.size && it.embedType==='X' && state.items.orderSources.has(it)) {
+      if (!state.crawl.linkSlots.size && hasReplaceableEmbedSource(it) && state.items.orderSources.has(it)) {
         refreshDisplayOrder(it,state.crawl.linkSlots,cache,ranks);
       }
     }
@@ -2564,6 +2593,11 @@ function syncMediaOrder() {
     state.items.orderDirty=true;
     throw e;
   }
+}
+
+const VIDEO_PLACEHOLDERS='div.fb-video[data-href],script[src*="embed.nicovideo.jp/watch/"],script[data-src*="embed.nicovideo.jp/watch/"],script[data-lazy-src*="embed.nicovideo.jp/watch/"]';
+function isFacebookVideoDiv(node) {
+  return node.tagName==='DIV' && node.hasAttribute('data-href') && node.matches('div.fb-video');
 }
 
 function extractFromDocument(doc, source, baseUrl, responsiveHidden, viewerRoot) {
@@ -2694,6 +2728,10 @@ function extractFromDocument(doc, source, baseUrl, responsiveHidden, viewerRoot)
     const concreteHref = resolveMediaReference(href, mediaBase);
     const abs = normalizeUrl(concreteHref, mediaBase);
     if (!abs) return;
+    if (shortVideoHost(abs.host)) {
+      if (!isOriginallyHidden(a,hiddenCache)) noteUnresolvedShortVideo(href);
+      return;
+    }
     const scope = scopeInfo.scope;
     const origHidden = isOriginallyHidden(a, hiddenCache);
     // A newly inserted copy of an already accepted viewer link affects
@@ -2713,6 +2751,9 @@ function extractFromDocument(doc, source, baseUrl, responsiveHidden, viewerRoot)
     const directImgur = getImgurDirectMedia(concreteHref);
     const hrefPost = directImgur ? null : getEmbedInfo(concreteHref);
     const embedFromHref = hrefPost || (!directImgur && abs.abs!==concreteHref && getEmbedInfo(abs.abs));
+    // A rejected Vimeo video must not borrow an unprotected URL from
+    // link text or be treated as a file by the suffix of its h parameter.
+    if (abs.vimeoVideo && !embedFromHref) return;
     const hrefIsDirectImage = isDirectImageUrl(concreteHref) || isDirectImageUrl(abs.abs);
     const hrefIsDirectVideo = isVideoUrl(concreteHref) || isVideoUrl(abs.abs);
     const hrefIsDirectMedia = hrefIsDirectImage || hrefIsDirectVideo;
@@ -2724,15 +2765,19 @@ function extractFromDocument(doc, source, baseUrl, responsiveHidden, viewerRoot)
     let textIsDirectVideo = false;
     if (textUrl) {
       textAbs = normalizeUrl(textUrl, baseUrl || location.href);
+      if (textAbs && shortVideoHost(textAbs.host)) {
+        if (!origHidden) noteUnresolvedShortVideo(textUrl);
+        textAbs=null;
+      }
       if (textAbs) {
         // Trim prose delimiters only for recognition of a displayed post;
         // never rewrite the request URL of a direct image/video.
-        const postText = textUrl.replace(/[）】」』。、，．),.]+$/,'');
+        const postText = textAbs.vimeoVideo ? textUrl : textUrl.replace(/[）】」』。、，．),.]+$/,'');
         textEmbed = getEmbedInfo(postText);
         if (textEmbed) textPostUrl = postText;
         else if (textAbs.abs!==textUrl) textEmbed = getEmbedInfo(textAbs.abs);
-        textIsDirectImage = isDirectImageUrl(textAbs.abs);
-        textIsDirectVideo = isVideoUrl(textAbs.abs);
+        textIsDirectImage = !textAbs.vimeoVideo && isDirectImageUrl(textAbs.abs);
+        textIsDirectVideo = !textAbs.vimeoVideo && isVideoUrl(textAbs.abs);
       }
     }
     let embedFromText = null;
@@ -2796,22 +2841,31 @@ function extractFromDocument(doc, source, baseUrl, responsiveHidden, viewerRoot)
     }
   });
 
-  const iframes = queryAllIncludingRoot(doc, 'iframe[src],iframe[data-src],iframe[data-lazy-src],script[src*="embed.nicovideo.jp/watch/"]');
-  iframes.forEach(function(fr) {
+  const embedNodes = queryAllIncludingRoot(doc, 'iframe[src],iframe[data-src],iframe[data-lazy-src],'+VIDEO_PLACEHOLDERS);
+  embedNodes.forEach(function(fr) {
     const scopeInfo = getScopedInfo(fr);
     if (scopeInfo.skip) return;
     let abs = null, info = null;
-    for (const attr of ['src','data-src','data-lazy-src']) {
+    const placeholder=fr.tagName==='DIV' || fr.tagName==='SCRIPT';
+    for (const attr of fr.tagName==='DIV' ? ['data-href'] : ['src','data-src','data-lazy-src']) {
       const src = fr.getAttribute(attr);
       if (!src) continue;
       const candidate = normalizeUrl(src, mediaBase);
       if (!candidate) continue;
       const rawFrame = resolveMediaReference(src, mediaBase);
       const direct = rawFrame && getEmbedInfoFromIframe(rawFrame);
+      if (placeholder) {
+        // Only direct provider sources count. Do not infer a script or
+        // Facebook widget from a generic wrapper's URL or another attribute.
+        if (!direct || (fr.tagName==='DIV' ? direct.type!=='FB' :
+            direct.type!=='NICO' || !/^https?:\/\/embed\.nicovideo\.jp\/watch\//i.test(rawFrame))) continue;
+        abs=candidate; info=direct; break;
+      }
       const parsed = direct || (rawFrame !== candidate.abs && getEmbedInfoFromIframe(candidate.abs));
+      if (candidate.vimeoVideo && !parsed) return; // no hashless lazy fallback
       // Generic URL unwrapping and host rewriting are not proof of an X widget.
       if (!direct && parsed && parsed.type === 'X') continue;
-      if (parsed && (fr.tagName !== 'SCRIPT' || parsed.type === 'NICO')) { abs = candidate; info = parsed; break; }
+      if (parsed) { abs = candidate; info = parsed; break; }
     }
     if (!info) return;
     const scope = scopeInfo.scope;
@@ -3626,6 +3680,7 @@ function collectCrawlLinksFromDocument(doc, baseUrl, details) {
   const preferSameOrigin = !!cfg.crawlPreferSameOriginOnly;
   function allowUrl(u) {
     if (!/^https?:$/.test(u.protocol)) return false;
+    if (shortVideoHost(u.hostname)) return false;
     if (isImageResourceLink(u.href) || isDirectImageUrl(u.href) || isVideoUrl(u.href)) return false;
     const key = normalizeCrawlUrl(u.href);
     if (!key || key === currentKey || key === initialKey) return false;
@@ -8335,11 +8390,12 @@ function getAdditionalVideoInfo(raw) {
   const q = u.searchParams;
   const result = (type, openUrl, url) => ({type,openUrl,url,identity:openUrl});
   let m,id,open,embed;
-  if (['vimeo.com','www.vimeo.com','player.vimeo.com'].includes(host)) {
+  if (isVimeoHost(host)) {
     m = (host === 'player.vimeo.com' ? /^\/video\/(\d+)\/?$/ : /^\/(\d+)(?:\/([a-f0-9]+))?\/?$/i).exec(path);
     if (!m) return null;
-    id=m[1];const hash=m[2] || q.get('h') || '';
-    if (hash && !/^[a-f0-9]+$/i.test(hash)) return null;
+    const hashes=q.getAll('h');
+    if (hashes.length>1 || (hashes.length && (!/^[a-f0-9]+$/i.test(hashes[0]) || (m[2] && m[2]!==hashes[0])))) return null;
+    id=m[1];const hash=m[2] || hashes[0] || '';
     open='https://vimeo.com/'+id+(hash?'/'+hash:'');
     embed='https://player.vimeo.com/video/'+id+(hash?'?h='+hash:'');
     return result('VIMEO',open,embed);
@@ -9962,7 +10018,9 @@ function setupMutationObserver() {
     if (t === 'VIDEO') return 'added-video';
     if (t === 'A') return 'added-a';
     if (t === 'IFRAME' || t === 'BLOCKQUOTE') return 'added-embed';
-    if (t === 'SCRIPT' && node && (node.getAttribute('src') || '').includes('embed.nicovideo.jp/watch/')) return 'added-embed';
+    if (t === 'DIV' && node && isFacebookVideoDiv(node)) return 'added-embed';
+    if (t === 'SCRIPT' && node && ['src','data-src','data-lazy-src'].some(attr=>
+        (node.getAttribute(attr) || '').includes('embed.nicovideo.jp/watch/'))) return 'added-embed';
     return '';
   };
   const isSelfMutationNode = function(node) {
@@ -10000,7 +10058,7 @@ function setupMutationObserver() {
     if (direct) return direct;
     if (!node.querySelector || !node.childElementCount) return '';
     try {
-      const hit = node.querySelector('img,picture,source,video,a,iframe,blockquote,script[src*="embed.nicovideo.jp/watch/"]');
+      const hit = node.querySelector('img,picture,source,video,a,iframe,blockquote,'+VIDEO_PLACEHOLDERS);
       if (hit && hit.tagName) return reasonFromTag(hit.tagName,hit) || 'added-child';
     } catch (e) {}
     return '';
@@ -10013,6 +10071,7 @@ function setupMutationObserver() {
       perfCount('mo.rawRecords', mutations.length);
       // Filter owned records before applying the legacy external-burst threshold.
       const external = mutations.filter(function(record) {
+        if (record.attributeName==='data-href' && !isFacebookVideoDiv(record.target)) return false;
         // A generic data-id change must not contribute to the burst threshold.
         if (record.attributeName==='data-id' && (record.target.tagName!=='BLOCKQUOTE' ||
             !/(?:^|\s)imgur-embed(?:\s|$)/.test(record.target.getAttribute('class') || ''))) return false;
@@ -10024,9 +10083,9 @@ function setupMutationObserver() {
         return;
       }
       mutations = external;
-      const xRefs=state.items.xOrderRefs;
-      if (xRefs && mutations.some(m=>m.type==='childList' &&
-          Array.prototype.some.call(m.removedNodes,n=>xRefs.has(n)))) markLinkOrderDirty();
+      const embedRefs=state.items.embedOrderRefs;
+      if (embedRefs && mutations.some(m=>m.type==='childList' &&
+          Array.prototype.some.call(m.removedNodes,n=>embedRefs.has(n)))) markLinkOrderDirty();
       if (state.crawl.linkSlots.size && mutations.some(m=>m.type==='childList' &&
           Array.prototype.some.call(m.removedNodes,n=>n.nodeType===1 &&
             (n.tagName==='A' || n.tagName==='IMG' || (n.childElementCount && n.querySelector('a[href],img')))))) markLinkOrderDirty();
@@ -10067,7 +10126,7 @@ function setupMutationObserver() {
                 if (oldValue === newValue) continue;
               }
               if (isSelfMutationNode(t)) continue;
-              const tr = reasonFromTag(t.tagName,t) || (/^(class|style|hidden)$/.test(name) && t.querySelector && t.querySelector('img') ? 'attr-image-ancestor' : '');
+              const tr = reasonFromTag(t.tagName,t) || (/^(class|style|hidden)$/.test(name) && t.querySelector && t.querySelector('img,'+VIDEO_PLACEHOLDERS) ? 'attr-media-ancestor' : '');
               if (tr && name) {
                 relevantCount += 1;
                 if (!reason) reason = 'attr-' + name;
@@ -10116,7 +10175,7 @@ function setupMutationObserver() {
               if (oldValue === newValue) continue;
             }
             if (isSelfMutationNode(t)) continue;
-            const tr = reasonFromTag(t.tagName,t) || (/^(class|style|hidden)$/.test(name) && t.querySelector && t.querySelector('img') ? 'attr-image-ancestor' : '');
+            const tr = reasonFromTag(t.tagName,t) || (/^(class|style|hidden)$/.test(name) && t.querySelector && t.querySelector('img,'+VIDEO_PLACEHOLDERS) ? 'attr-media-ancestor' : '');
             if (tr && name) {
               relevantCount += 1;
               if (!reason) reason = 'attr-' + name;
