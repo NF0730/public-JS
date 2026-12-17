@@ -13,7 +13,7 @@ javascript:(function(){
  * Reuse responsive class decisions within each synchronous CSS-rule pass.
  */
 const SCRIPT_NAME = 'img view b64';
-const SCRIPT_REV = '3.0.10';
+const SCRIPT_REV = '3.0.11';
 const BLANK_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
 const RUN_TOKEN = SCRIPT_NAME + ':' + SCRIPT_REV + ':' + Date.now() + ':' + Math.random();
 
@@ -36,6 +36,7 @@ const state = {
     byId: new Map(),
     nextId: 1,
     orderDirty: false,
+    orderSources: new WeakMap(),
     liveImageVisibility: new Map(),
     liveVisibilityDirty: false,
     visualGroups: [],
@@ -174,6 +175,9 @@ const state = {
     queuePriority: new Set(),
     pageOrder: new Map(),
     contentRoutes: new Map(),
+    linkSlots: new Map(),
+    linkEdges: new Map(),
+    viewerNumbers: new Map(),
     responsiveCss: new Map(),
     responsiveCssBytes: 0,
     visited: new Set(),
@@ -645,6 +649,9 @@ function cleanupUi() {
   state.items.liveImageVisibility.clear();
   state.crawl.responsiveCss.clear();
   state.crawl.contentRoutes.clear();
+  state.crawl.linkSlots.clear();
+  state.crawl.linkEdges.clear();
+  state.crawl.viewerNumbers.clear();
   for (const it of state.items.list) {it.__visualGroup=null;it.__visualOrder=null;}
   if (state.items.renderRaf) cancelAnimationFrame(state.items.renderRaf);
   state.items.renderRaf = 0;
@@ -932,7 +939,7 @@ function initCfg() {
     moMaxMutations: 80,
     moBatchRoots: false,
     moObserveAttributes: true,
-    moAttrFilter: ['src','srcset','data-src','data-srcset','href','style','class','poster','data-poster','data-thumbnail','data-thumb','data-preview-image','data-lazy-src','hidden'],
+    moAttrFilter: ['src','srcset','data-src','data-srcset','href','style','class','poster','data-poster','data-thumbnail','data-thumb','data-preview-image','data-lazy-src','hidden','data-id'],
     wdEnabled: true,
     wdTickMs: 1200,
     wdStallMsThumb: 9000,
@@ -1192,7 +1199,7 @@ function getMediaDocumentBase(doc, fallback) {
   return tag ? (resolveMediaReference(tag.getAttribute('href'), base) || base) : base;
 }
 
-function normalizeUrl(raw, base) {
+function normalizeUrl(raw, base, providerPost) {
   if (!raw) return null;
   const s = String(raw).trim();
   if (!s) return null;
@@ -1206,7 +1213,8 @@ function normalizeUrl(raw, base) {
   } catch (e) {
     return null;
   }
-  const unwrapKeys = ['url', 'u', 'img', 'image', 'media'];
+  // A verified post may itself link elsewhere. Its query is not a redirect.
+  const unwrapKeys = providerPost ? [] : ['url', 'u', 'img', 'image', 'media'];
   let unwrapped = '';
   for (let i = 0; i < unwrapKeys.length; i += 1) {
     const key = unwrapKeys[i];
@@ -1542,11 +1550,7 @@ function matchesFilterKey(item, key) {
   if (k === 'BODY') return item.scope === 'body';
   if (k === 'IMG') return item.kind === 'img';
   if (k === 'VIDEO') return item.kind === 'video';
-  if (k === 'X') return item.kind === 'embed' && item.embedType === 'X';
-  if (k === 'INSTA') return item.embedType === 'INSTA';
-  if (k === 'IMGUR') return isImgurFilterItem(item);
-  if (k === 'YT') return item.kind === 'embed' && item.embedType === 'YT';
-  if (k === 'TT') return item.kind === 'embed' && item.embedType === 'TT';
+  if (k === 'X' || k === 'INSTA' || k === 'IMGUR' || k === 'YT' || k === 'TT') return getMediaProviderType(item) === k;
   if (k === 'EXTVIDEO') return isAdditionalVideoItem(item);
   return true;
 }
@@ -1578,14 +1582,10 @@ function countFilterItem(counts, item) {
   if (item.scope === 'body') counts.BODY += 1;
   if (item.kind === 'img') counts.IMG += 1;
   if (item.kind === 'video') counts.VIDEO += 1;
-  if (item.embedType === 'INSTA') counts.INSTA += 1;
-  if (isImgurFilterItem(item)) counts.IMGUR += 1;
-  if (item.kind === 'embed') {
-    if (item.embedType === 'X') counts.X += 1;
-    if (item.embedType === 'YT') counts.YT += 1;
-    if (item.embedType === 'TT') counts.TT += 1;
-    if (isAdditionalVideoItem(item)) counts.EXTVIDEO += 1;
-  }
+  // The service badge, chip and counter must agree for direct CDN media too.
+  const provider = getMediaProviderType(item);
+  if (provider==='X' || provider==='INSTA' || provider==='IMGUR' || provider==='YT' || provider==='TT') counts[provider] += 1;
+  if (isAdditionalVideoItem(item)) counts.EXTVIDEO += 1;
 }
 
 function collectFilterCounts() {
@@ -1596,7 +1596,9 @@ function collectFilterCounts() {
 
 function applyFilterSort() {
   if (state.ui.disposed || !state.ui.grid) return;
-  for (const group of state.items.visualGroups) if (group.length>1) refreshVisualGroup(group);
+  if (!state.items.orderDirty || !state.crawl.linkSlots.size) {
+    for (const group of state.items.visualGroups) if (group.length>1) refreshVisualGroup(group);
+  }
   syncMediaOrder();
   invalidateVisibilityStats('filter-sort');
   const counts = createFilterCounts();
@@ -1623,6 +1625,7 @@ function applyFilterSort() {
   state.ui.visibilityStatsLimit = 0;
   applyErrorVis();
   updateChipUI(counts);
+  syncOpenLightboxOrder();
   if (state.thumb && !state.thumb.observer && typeof state.thumb.scanNow === 'function') state.thumb.scanNow();
 }
 
@@ -2283,11 +2286,168 @@ function mediaPageRank(item, ranks) {
 function compareMediaOrder(a,b,ranks) {
   return compareOrderPath(mediaPageRank(a,ranks),mediaPageRank(b,ranks)) ||
     (a.__orderPage === b.__orderPage ? 0 : String(a.__orderPage).localeCompare(String(b.__orderPage))) ||
-    compareOrderPath(a.__orderPath || [],b.__orderPath || []) || (a.index ?? Number.MAX_SAFE_INTEGER)-(b.index ?? Number.MAX_SAFE_INTEGER);
+    compareOrderPath(a.__orderPath || [],b.__orderPath || []) ||
+    // One link may contain several viewer pages. Compare those pages before
+    // their local paths, using the same per-sort rank cache as the grid.
+    (a.__inner && b.__inner ? compareMediaOrder(a.__inner,b.__inner,ranks) : 0) ||
+    (a.index ?? Number.MAX_SAFE_INTEGER)-(b.index ?? Number.MAX_SAFE_INTEGER);
+}
+
+// Display positions are separate from page identity (visual fingerprints,
+// quality selection, page labels and crawl priority still use the source).
+function markLinkOrderDirty() {
+  state.items.orderDirty=true;
+  if (state.ui.grid && state.items.list.length) scheduleApplyFilterSort('link-order');
+}
+
+function recordLinkSlot(key,page,anchor,cache) {
+  if (!anchor || anchor.nodeType!==1 || !anchor.parentElement) return;
+  const slots=state.crawl.linkSlots;
+  const list=slots.get(key) || [];
+  const live=anchor.ownerDocument===document;
+  const weak=live && typeof WeakRef==='function';
+  const path=mediaOrderPath(anchor,cache);
+  // Detached pages are immutable. Retain only the first path per page;
+  // live occurrences must remain independent if one moves or disappears.
+  const prior=weak ? list.byAnchor && list.byAnchor.get(anchor) : list.find(x=>x.__orderPage===page);
+  if (prior) {
+    if (weak || compareOrderPath(path,prior.__orderPath)<0) prior.__orderPath=path;
+    return;
+  }
+  const source={__orderPage:page,__orderPath:path};
+  if (weak) {
+    if (!list.byAnchor) list.byAnchor=new WeakMap();
+    list.byAnchor.set(anchor,source);
+    source.__orderRef=new WeakRef(anchor);
+    source.href=anchor.href;
+  }
+  list.push(source);
+  slots.set(key,list);
+  if (state.crawl.visited.has(key) || state.crawl.queueDedup.has(key)) markLinkOrderDirty();
+}
+
+// A viewer continuation stays inside the source slot. A redirect adds no
+// page boundary. Never use queue priority to decide whether this is a pager.
+function recordLinkEdge(from,to,step) {
+  if (!from || !to || from===to) return;
+  const edges=state.crawl.linkEdges;
+  if (!edges.has(from)) edges.set(from,new Map());
+  const out=edges.get(from);
+  if (out.has(to) && out.get(to)<=step) return;
+  out.set(to,step);
+  if (step) recordViewerNumbers(from,to);
+  if (state.crawl.visited.has(to)) markLinkOrderDirty();
+}
+
+// Page numbers belong to a confirmed continuation pair, not to every
+// pathname ending in digits. Parse once on discovery, not inside the sort.
+function recordViewerNumbers(from,to) {
+  try {
+    const a=new URL(from), b=new URL(to);
+    const page=u=>u.searchParams.get('p') || u.searchParams.get('page') || '';
+    const numbers=state.crawl.viewerNumbers;
+    for (const u of [a,b]) {
+      const n=page(u);
+      if (/^\d+$/.test(n)) numbers.set(u.href,Number(n));
+    }
+    if (a.pathname===b.pathname || page(a) || page(b)) return;
+    const family=u=>{
+      const m=/(?:[-_](\d+)|\/page[-_\/]?(\d+))(?=\/?$|\.[a-z]+$)/i.exec(u.pathname);
+      return [u.pathname.replace(m ? m[0] : '','').replace(/\/$/,''),m ? Number(m[1] || m[2]) : 1];
+    };
+    const [ax,an]=family(a),[bx,bn]=family(b);
+    if (ax===bx && an>0 && bn>0 && Math.max(an,bn)<=state.cfg.crawlArticleMaxPages) {
+      numbers.set(from,an);numbers.set(to,bn);
+    }
+  } catch (e) {}
+}
+
+function resolveLinkSlots(cache,ranks) {
+  const result=new Map(), pending=[];
+  const offer=(key,pos)=>{
+    if (state.crawl.contentRoutes.get(key)==='page') return;
+    const old=result.get(key);
+    if (old && compareMediaOrder(old,pos,ranks)<=0) return;
+    result.set(key,pos);
+    pending.push(key);
+  };
+  for (const [key,list] of state.crawl.linkSlots) {
+    for (const source of list) {
+      if (source.__orderRef) {
+        const el=source.__orderRef.deref();
+        if (!el || !el.isConnected || el.ownerDocument!==document || !el.parentElement ||
+            (el.href!==source.href && normalizeCrawlUrl(el.href)!==key)) continue;
+        source.__orderPath=mediaOrderPath(el,cache);
+      }
+      offer(key,{__orderPage:source.__orderPage,__orderPath:source.__orderPath.concat(-1,0)});
+    }
+  }
+  // Only strictly earlier paths propagate, including across prev/next cycles.
+  for (let i=0;i<pending.length;i++) {
+    const key=pending[i], edges=state.crawl.linkEdges.get(key);
+    if (!edges) continue;
+    const source=result.get(key);
+    for (const [to,step] of edges) {
+      const path=source.__orderPath.slice();
+      path[path.length-1]+=step;
+      offer(to,{__orderPage:source.__orderPage,__orderPath:path,
+        aliasOf:step ? null : (source.aliasOf || key)});
+    }
+  }
+  // Resolve cycles and the earliest entry first. Order only inside the
+  // selected slot by explicit page number, then by distance for ties.
+  if (state.crawl.viewerNumbers.size) {
+    for (const [key,pos] of result) {
+      const depth=pos.__orderPath.pop();
+      const numbers=state.crawl.viewerNumbers;
+      pos.__orderPath.push(numbers.get(key) ?? numbers.get(pos.aliasOf) ?? 1,depth);
+    }
+  }
+  return result;
+}
+
+function rememberOrderSources(existing,item) {
+  const sources=state.items.orderSources;
+  let list=sources.get(existing);
+  if (!list) { list=[]; sources.set(existing,list); }
+  for (const it of [existing,item]) {
+    const page=it.__orderPage, ref=it.__orderRef, path=it.__orderPath;
+    const old=list.find(x=>ref ? x.__orderRef && x.__orderRef.deref()===ref.deref() : !x.__orderRef && x.__orderPage===page);
+    if (!old) list.push({__orderPage:page,__orderPath:path,__orderRef:ref});
+    else if (ref || compareOrderPath(path,old.__orderPath)<0) old.__orderPath=path;
+  }
+  if (existing.card && state.crawl.linkSlots.size && (item.source==='crawl' || existing.source==='crawl')) markLinkOrderDirty();
+}
+
+function refreshDisplayOrder(it,slots,cache,ranks) {
+  const sources=state.items.orderSources.get(it);
+  if (!sources && !slots.has(it.__orderPage)) {
+    it.__displayOrder=null;
+    return;
+  }
+  let best=null;
+  for (const src of sources || [it]) {
+    if (sources && src.__orderRef) {
+      const el=src.__orderRef.deref();
+      if (!el || !el.isConnected || el.ownerDocument!==document) continue;
+      src.__orderPath=mediaOrderPath(el,cache);
+    }
+    const slot=slots.get(src.__orderPage);
+    // Store just the sort fields: the item is also exposed to diagnostics.
+    const pos=slot ? {__orderPage:slot.__orderPage,__orderPath:slot.__orderPath,
+      __inner:{__orderPage:src.__orderPage,__orderPath:src.__orderPath,index:it.index}} : src;
+    if (!best || compareMediaOrder(pos,best,ranks)<0) best=pos;
+  }
+  it.__displayOrder=best && best!==it ? best : null;
+}
+
+function displayOrder(it) {
+  return it.__displayOrder || it;
 }
 
 function keepEarlierMediaOrder(existing,item) {
   if (!existing.__orderPath || !item.__orderPath) return;
+  if (existing.kind==='img' && item.kind==='img') rememberOrderSources(existing,item);
   if (existing.__orderRef && existing.__orderRef.deref() === (item.__orderRef && item.__orderRef.deref())) {
     existing.__orderPath=item.__orderPath;
     return;
@@ -2312,12 +2472,18 @@ function syncMediaOrder() {
     // Rank the actual comparison operands, including off-grid visual anchors.
     // Do not refresh off-grid paths or retain ranks across crawl updates.
     const ranks=new Map();
-    cards.sort((a,b)=>compareMediaOrder(a.__visualOrder || a,b.__visualOrder || b,ranks) || a.index-b.index);
+    if (state.crawl.linkSlots.size) {
+      const slots=resolveLinkSlots(cache,ranks);
+      for (const it of cards) refreshDisplayOrder(it,slots,cache,ranks);
+      for (const group of state.items.visualGroups) if (group.length>1) refreshVisualGroup(group,ranks);
+    }
+    cards.sort((a,b)=>compareMediaOrder(displayOrder(a.__visualOrder || a),displayOrder(b.__visualOrder || b),ranks) || a.index-b.index);
     let cursor=state.ui.grid.firstElementChild;
     for (const it of cards) {
       if (it.card===cursor) cursor=cursor.nextElementSibling;
       else state.ui.grid.insertBefore(it.card,cursor);
     }
+    syncOpenLightboxOrder();
   } catch (e) {
     state.items.orderDirty=true;
     throw e;
@@ -2454,24 +2620,41 @@ function extractFromDocument(doc, source, baseUrl, responsiveHidden, viewerRoot)
     if (!abs) return;
     const scope = scopeInfo.scope;
     const origHidden = isOriginallyHidden(a, hiddenCache);
+    // A newly inserted copy of an already accepted viewer link affects
+    // placement only. Mutation rescans never expand the crawl queue.
+    if (a.ownerDocument===document && state.crawl.linkSlots.size && scope==='body') {
+      const key=normalizeCrawlUrl(concreteHref);
+      if (state.crawl.linkSlots.has(key) && !inSecondaryContent(a) && !origHidden) {
+        const kind=contentLinkKind(a,location.href,mediaBase);
+        if (kind==='gallery' || kind==='probe') recordLinkSlot(key,normalizeCrawlUrl(location.href),a,orderCache);
+      }
+    }
     const linkImg = a.querySelector ? a.querySelector('img') : null;
     if (responsiveHidden && linkImg && !String(a.textContent || '').trim() &&
         Array.from(a.querySelectorAll('img')).every(img=>responsiveHidden.has(img))) return;
     const linkSize = linkImg ? getImgSize(linkImg) : { w: 0, h: 0 };
-    const imPost = getImgurPost(concreteHref);
-    const embedFromHref = imPost ? {type:'IMGUR',url:imPost.embedUrl,openUrl:imPost.openUrl} : (getImgurDirectMedia(concreteHref) ? null : (getAdditionalVideoInfo(concreteHref) || getEmbedInfo(abs.abs)));
+    // Parse a provider's own URL before applying generic image URL unwrapping.
+    const directImgur = getImgurDirectMedia(concreteHref);
+    const hrefPost = directImgur ? null : getEmbedInfo(concreteHref);
+    const embedFromHref = hrefPost || (!directImgur && abs.abs!==concreteHref && getEmbedInfo(abs.abs));
     const hrefIsDirectImage = isDirectImageUrl(concreteHref) || isDirectImageUrl(abs.abs);
     const hrefIsDirectVideo = isVideoUrl(concreteHref) || isVideoUrl(abs.abs);
     const hrefIsDirectMedia = hrefIsDirectImage || hrefIsDirectVideo;
     const textUrl = findFirstHttpUrlInText(a.textContent || '');
     let textAbs = null;
     let textEmbed = null;
+    let textPostUrl = null;
     let textIsDirectImage = false;
     let textIsDirectVideo = false;
     if (textUrl) {
       textAbs = normalizeUrl(textUrl, baseUrl || location.href);
       if (textAbs) {
-        textEmbed = getAdditionalVideoInfo(textUrl) || getEmbedInfo(textAbs.abs);
+        // Trim prose delimiters only for recognition of a displayed post;
+        // never rewrite the request URL of a direct image/video.
+        const postText = textUrl.replace(/[）】」』。、，．),.]+$/,'');
+        textEmbed = getEmbedInfo(postText);
+        if (textEmbed) textPostUrl = postText;
+        else if (textAbs.abs!==textUrl) textEmbed = getEmbedInfo(textAbs.abs);
         textIsDirectImage = isDirectImageUrl(textAbs.abs);
         textIsDirectVideo = isVideoUrl(textAbs.abs);
       }
@@ -2480,7 +2663,7 @@ function extractFromDocument(doc, source, baseUrl, responsiveHidden, viewerRoot)
     if (!embedFromHref && !hrefIsDirectMedia && textEmbed) {
       embedFromText = textEmbed;
       if (embedFromText && !embedFromText.openUrl && textAbs) {
-        embedFromText = Object.assign({}, embedFromText, { openUrl: textAbs.abs });
+        embedFromText = Object.assign({}, embedFromText, { openUrl: textPostUrl || textAbs.abs });
       }
     }
     const textIsDirectMedia = textIsDirectImage || textIsDirectVideo;
@@ -2490,20 +2673,22 @@ function extractFromDocument(doc, source, baseUrl, responsiveHidden, viewerRoot)
     const embed = embedFromHref || embedFromText;
     if (embed) {
       const previewText = getEmbedPreviewTextFromElement(a, [abs.abs, embed.openUrl || '', embed.url || '', textAbs ? textAbs.abs : '']);
-      items.push(makeOrderedItem('embed', abs.abs, {
+      // A shared redirect href is not the identity of distinct text posts.
+      const postUrl=embedFromText ? (textPostUrl || textAbs.abs) : (hrefPost ? concreteHref : abs.abs);
+      items.push(makeOrderedItem('embed', postUrl, {
         width: 0,
         height: 0,
         scope: scope,
         origHidden: origHidden,
         source: source,
-        openUrl: embed.openUrl || abs.abs,
+        openUrl: embed.openUrl || postUrl,
         embedType: embed.type,
         embedUrl: embed.url,
         previewText: previewText,
         el: a
       }, baseUrl));
     }
-    if (!embedFromHref && (hrefIsDirectVideo || directVideoFromText)) {
+    if (!embed && (hrefIsDirectVideo || directVideoFromText)) {
       const mediaUrl = directVideoFromText && textAbs ? (isVideoUrl(textUrl) ? resolveMediaReference(textUrl, mediaBase) : (textAbs.sourceAbs || textAbs.abs)) : (isVideoUrl(concreteHref) ? concreteHref : (abs.sourceAbs || abs.abs));
       items.push(makeOrderedItem('video', mediaUrl, {
         width: 0,
@@ -2516,7 +2701,7 @@ function extractFromDocument(doc, source, baseUrl, responsiveHidden, viewerRoot)
         embedType: mediaHintType,
         el: a
       }, baseUrl));
-    } else if (!embedFromHref && (hrefIsDirectImage || directImageFromText)) {
+    } else if (!embed && (hrefIsDirectImage || directImageFromText)) {
       const mediaUrl = directImageFromText && textAbs ? (isDirectImageUrl(textUrl) ? resolveMediaReference(textUrl, mediaBase) : (textAbs.sourceAbs || textAbs.abs)) : (isDirectImageUrl(concreteHref) ? concreteHref : (abs.sourceAbs || abs.abs));
       const thumbUrl = linkImg ? resolveMediaReference(linkImg.ownerDocument === document ? (linkImg.currentSrc || linkImg.getAttribute('src')) : linkImg.getAttribute('src'), mediaBase) : '';
       const sameSource = !!thumbUrl && thumbUrl === mediaUrl;
@@ -2813,7 +2998,7 @@ function makeItem(kind, url, meta, baseUrl) {
   const resolved = resolveMediaReference(url, baseUrl || location.href);
   const directImgur = (kind === 'video' || kind === 'img') ? getImgurDirectMedia(resolved) : null;
   const concrete = directImgur ? directImgur.url : resolved;
-  const norm = normalizeUrl(concrete, baseUrl || location.href);
+  const norm = normalizeUrl(concrete, baseUrl || location.href, kind==='embed');
   if (!norm) return null;
   const media = kind === 'img' || kind === 'video';
   let knownImageHost = false;
@@ -3372,6 +3557,7 @@ function collectCrawlLinksFromDocument(doc, baseUrl, details) {
   const routes=state.crawl.contentRoutes;
   const scopePass=new WeakMap();
   const parentKind=routes.get(currentKey)||'page';
+  const orderCache=new WeakMap();
   const links = Array.from(doc.querySelectorAll('link[rel~="next"][href],link[rel~="prev"][href],a[href]'));
   links.forEach(function(a) {
     const href=a.getAttribute('href');
@@ -3395,6 +3581,10 @@ function collectCrawlLinksFromDocument(doc, baseUrl, details) {
     const old=routes.get(key);
     const route=kind==='page'?(parentKind==='page'?'page':'gallery'):kind;
     if(!old || route==='page' || (old==='probe' && route==='gallery'))routes.set(key,route);
+    if (route==='page') {
+      if (old && old!=='page') markLinkOrderDirty();
+    } else if (kind==='page') recordLinkEdge(currentKey,key,1);
+    else recordLinkSlot(key,currentKey,a,orderCache);
     if(inBody)bodyKeys.add(key);
     if(wrapped && details) details.wrappedViewerCount=(details.wrappedViewerCount||0)+1;
   });
@@ -3854,7 +4044,10 @@ async function crawlFetch(url) {
     const doc = new DOMParser().parseFromString(html, 'text/html');
     const viewerRoot=route==='page'?null:qualifyImageViewer(doc,responseUrl,route);
     if(route!=='page' && !viewerRoot){state.log.push('crawl','skip non-viewer '+url);return;}
-    if(route!=='page' && state.crawl.contentRoutes.get(normalizeCrawlUrl(responseUrl))!=='page')state.crawl.contentRoutes.set(normalizeCrawlUrl(responseUrl),'gallery');
+    if(route!=='page' && state.crawl.contentRoutes.get(normalizeCrawlUrl(responseUrl))!=='page'){
+      state.crawl.contentRoutes.set(normalizeCrawlUrl(responseUrl),'gallery');
+      if (responseUrl!==url) recordLinkEdge(normalizeCrawlUrl(url),normalizeCrawlUrl(responseUrl),0);
+    }
     const responsiveHidden = await getDetachedResponsiveHidden(doc,responseUrl,controller.signal);
     if (crawlStopped()) return;
     const items = extractFromDocument(doc, 'crawl', responseUrl, responsiveHidden, viewerRoot);
@@ -3920,7 +4113,12 @@ async function startCrawl() {
   state.crawl.queueDedup.clear();
   state.crawl.queuePriority.clear();
   state.crawl.pageOrder.clear();
-  if (!state.cfg.crawlBootstrapReuse) state.crawl.contentRoutes.clear();
+  if (!state.cfg.crawlBootstrapReuse) {
+    state.crawl.contentRoutes.clear();
+    state.crawl.linkSlots.clear();
+    state.crawl.linkEdges.clear();
+    state.crawl.viewerNumbers.clear();
+  }
   state.crawl.mode = '';
   state.crawl.pagerBase = '';
   state.crawl.pagerParam = '';
@@ -5108,10 +5306,10 @@ function visualRenditionMatch(a,b) {
   return visualPixelsMatch(a,b,false) || (aspect>1.035 && (visualPixelsMatch(a,b,1) || visualPixelsMatch(a,b,2)));
 }
 
-function refreshVisualGroup(group) {
+function refreshVisualGroup(group,ranks) {
   const eligible=group.filter(e=>visualEligible(e.item));
-  const earliest=eligible.reduce((v,e)=>!v || compareMediaOrder(e.item,v.item)<0?e:v,null);
-  const winner=eligible.reduce((v,e)=>!v || e.w*e.h>v.w*v.h || (e.w*e.h===v.w*v.h && compareMediaOrder(e.item,v.item)<0)?e:v,null);
+  const earliest=eligible.reduce((v,e)=>!v || compareMediaOrder(displayOrder(e.item),displayOrder(v.item),ranks)<0?e:v,null);
+  const winner=eligible.reduce((v,e)=>!v || e.w*e.h>v.w*v.h || (e.w*e.h===v.w*v.h && compareMediaOrder(e.item,v.item,ranks)<0)?e:v,null);
   for(const e of group){
     const it=e.item,duplicate=!!(winner && e!==winner && eligible.includes(e));
     const order=winner===e && earliest && earliest!==e?earliest.item:null;
@@ -6288,10 +6486,6 @@ function getMediaProviderType(item) {
   return t;
 }
 
-function isImgurFilterItem(item) {
-  return getMediaProviderType(item) === 'IMGUR';
-}
-
 function getMediaBadgeInfo(item) {
   if (!item) return null;
   let t = getMediaProviderType(item);
@@ -7223,14 +7417,28 @@ function bindLightboxZoomGestures(frame) {
   });
 }
 
-function buildLightboxList() {
-  syncMediaOrder();
+function visibleGridItems() {
   const list = [];
   for (const card of state.ui.grid.querySelectorAll('.card')) {
     if (card.classList.contains('is-hidden') || card.classList.contains('is-error')) continue;
     list.push(state.items.byId.get(card.dataset.id));
   }
-  state.lb.list = list;
+  return list;
+}
+
+function syncOpenLightboxOrder() {
+  if (!state.lb.open || !state.lb.currentId) return;
+  const list=visibleGridItems();
+  const idx=list.findIndex(it=>it && it.id===state.lb.currentId);
+  if (idx<0) return;
+  state.lb.list=list;
+  state.lb.index=idx;
+  updateLightboxChrome();
+}
+
+function buildLightboxList() {
+  syncMediaOrder();
+  state.lb.list=visibleGridItems();
 }
 
 function openLightboxById(id) {
@@ -8106,15 +8314,16 @@ function getAdditionalVideoInfo(raw) {
 function getEmbedInfo(url) {
   const extra = getAdditionalVideoInfo(url);
   if (extra) return extra;
-  const x = /https?:\/\/(?:x\.com|twitter\.com|mobile\.twitter\.com)\/(?:[^/?#]+\/status\/|i\/web\/status\/|i\/status\/)(\d+)/i.exec(url);
-  if (x) return { type: 'X', url: 'https://platform.twitter.com/embed/Tweet.html?id=' + x[1] };
-  const ig = /https?:\/\/www\.instagram\.com\/(p|reel|tv)\/([^/?#]+)/i.exec(url);
+  if (!/^https?:\/\//i.test(url)) return null;
+  if (/^https?:\/\/(?:(?:www|mobile)\.)?(?:x|twitter)\.com\//i.test(url)) {
+    const x=extractXStatusInfo(url);
+    if (x) return {type:'X',url:'https://platform.twitter.com/embed/Tweet.html?id='+x.id,openUrl:url};
+  }
+  const ig = /^https?:\/\/(?:www\.)?instagram\.com\/(p|reel|tv)\/([^/?#]+)/i.exec(url);
   if (ig) return { type: 'INSTA', url: 'https://www.instagram.com/' + ig[1] + '/' + ig[2] + '/embed' };
-  const ig2 = /https?:\/\/instagram\.com\/(p|reel|tv)\/([^/?#]+)/i.exec(url);
-  if (ig2) return { type: 'INSTA', url: 'https://www.instagram.com/' + ig2[1] + '/' + ig2[2] + '/embed' };
   const ytId = extractYoutubeIdFromUrl(url);
   if (ytId) return { type: 'YT', url: 'https://www.youtube.com/embed/' + ytId, openUrl: url };
-  const ttVideo = /https?:\/\/(?:www\.)?tiktok\.com\/@([^/?#]+)\/video\/(\d+)/i.exec(url);
+  const ttVideo = /^https?:\/\/(?:www\.)?tiktok\.com\/@([^/?#]+)\/video\/(\d+)(?=[/?#]|$)/i.exec(url);
   if (ttVideo) {
     return {
       type: 'TT',
@@ -8122,7 +8331,7 @@ function getEmbedInfo(url) {
       openUrl: 'https://www.tiktok.com/@' + ttVideo[1] + '/video/' + ttVideo[2]
     };
   }
-  const ttEmbed = /https?:\/\/(?:www\.)?tiktok\.com\/(?:embed\/v2|player\/v1)\/(\d+)/i.exec(url);
+  const ttEmbed = /^https?:\/\/(?:www\.)?tiktok\.com\/(?:embed\/v2|player\/v1)\/(\d+)(?=[/?#]|$)/i.exec(url);
   if (ttEmbed) {
     return {
       type: 'TT',
@@ -8143,9 +8352,10 @@ function getEmbedInfoFromIframe(srcAbs) {
   try { u = new URL(srcAbs, location.href); } catch (e) { return null; }
   const host = u.hostname.toLowerCase();
   const path = u.pathname || '';
-  if (host === 'platform.twitter.com' && /\/embed\/Tweet\.html$/i.test(path)) {
+  if (!/^https?:$/.test(u.protocol) || u.username || u.password) return null;
+  if (host === 'platform.twitter.com' && /^\/embed\/Tweet\.html$/i.test(path)) {
     const id = u.searchParams.get('id');
-    if (id) {
+    if (id && /^\d+$/.test(id)) {
       return {
         type: 'X',
         embedUrl: 'https://platform.twitter.com/embed/Tweet.html?id=' + id,
@@ -8161,7 +8371,7 @@ function getEmbedInfoFromIframe(srcAbs) {
       openUrl: srcAbs
     };
   }
-  if (host.endsWith('instagram.com')) {
+  if (host === 'instagram.com' || host.endsWith('.instagram.com')) {
     const m = /\/(p|reel|tv)\/([^/?#]+)\/embed\/?$/i.exec(path);
     if (m) {
       return {
@@ -8255,10 +8465,10 @@ function extractXStatusInfo(raw) {
     host !== 'mobile.twitter.com' && !host.endsWith('.mobile.twitter.com')
   ) return null;
   const path = u.pathname || '';
-  let m = /^\/([^/?#]+)\/status\/(\d+)(?:[/?#]|$)/i.exec(path);
-  if (m) return { user: (m[1] || '').replace(/^@/, ''), id: m[2] || '' };
-  m = /^\/i\/(?:web\/)?status\/(\d+)(?:[/?#]|$)/i.exec(path);
+  let m = /^\/i\/(?:web\/)?status\/(\d+)(?:[/?#]|$)/i.exec(path);
   if (m) return { user: '', id: m[1] || '' };
+  m = /^\/([^/?#]+)\/status\/(\d+)(?:[/?#]|$)/i.exec(path);
+  if (m) return { user: (m[1] || '').replace(/^@/, ''), id: m[2] || '' };
   return null;
 }
 
@@ -9116,6 +9326,7 @@ function allowOpen(url) {
     if (isImageUrl(abs) || isVideoUrl(abs)) return true;
     if (getAdditionalVideoInfo(abs)) return true;
     const host = u.hostname.toLowerCase();
+    if ((host==='youtube-nocookie.com' || host.endsWith('.youtube-nocookie.com')) && extractYoutubeIdFromUrl(abs)) return true;
     const allow = [
       'x.com',
       'twitter.com',
@@ -9658,13 +9869,14 @@ function setupMutationObserver() {
   if (typeof MutationObserver !== 'function') return;
   const target = document.body;
   if (!target) return;
-  const reasonFromTag = function(tag) {
+  const reasonFromTag = function(tag, node) {
     if (!tag) return '';
     const t = tag.toUpperCase();
     if (t === 'IMG' || t === 'PICTURE' || t === 'SOURCE') return 'added-img';
     if (t === 'VIDEO') return 'added-video';
     if (t === 'A') return 'added-a';
     if (t === 'IFRAME' || t === 'BLOCKQUOTE') return 'added-embed';
+    if (t === 'SCRIPT' && node && (node.getAttribute('src') || '').includes('embed.nicovideo.jp/watch/')) return 'added-embed';
     return '';
   };
   const isSelfMutationNode = function(node) {
@@ -9698,12 +9910,12 @@ function setupMutationObserver() {
   const findReasonFromNode = function(node) {
     if (!node || node.nodeType !== 1) return '';
     if (isSelfMutationNode(node)) return '';
-    const direct = reasonFromTag(node.tagName);
+    const direct = reasonFromTag(node.tagName,node);
     if (direct) return direct;
     if (!node.querySelector || !node.childElementCount) return '';
     try {
-      const hit = node.querySelector('img,picture,source,video,a,iframe,blockquote');
-      if (hit && hit.tagName) return reasonFromTag(hit.tagName) || 'added-child';
+      const hit = node.querySelector('img,picture,source,video,a,iframe,blockquote,script[src*="embed.nicovideo.jp/watch/"]');
+      if (hit && hit.tagName) return reasonFromTag(hit.tagName,hit) || 'added-child';
     } catch (e) {}
     return '';
   };
@@ -9714,13 +9926,21 @@ function setupMutationObserver() {
       perfCount('mo.callback');
       perfCount('mo.rawRecords', mutations.length);
       // Filter owned records before applying the legacy external-burst threshold.
-      const external = mutations.filter(function(record) { return !isSelfMutationRecord(record); });
+      const external = mutations.filter(function(record) {
+        // A generic data-id change must not contribute to the burst threshold.
+        if (record.attributeName==='data-id' && (record.target.tagName!=='BLOCKQUOTE' ||
+            !/(?:^|\s)imgur-embed(?:\s|$)/.test(record.target.getAttribute('class') || ''))) return false;
+        return !isSelfMutationRecord(record);
+      });
       perfCount('mo.selfRecords', mutations.length - external.length);
       if (!external.length) {
         perfEnd('mo.callback', moCallbackStartedAt);
         return;
       }
       mutations = external;
+      if (state.crawl.linkSlots.size && mutations.some(m=>m.type==='childList' &&
+          Array.prototype.some.call(m.removedNodes,n=>n.nodeType===1 &&
+            (n.tagName==='A' || n.tagName==='IMG' || (n.childElementCount && n.querySelector('a[href],img')))))) markLinkOrderDirty();
       const maxMut = state.cfg.moMaxMutations || 0;
       if (!state.cfg.moBatchRoots) {
         if (maxMut && mutations.length > maxMut) {
@@ -9758,7 +9978,7 @@ function setupMutationObserver() {
                 if (oldValue === newValue) continue;
               }
               if (isSelfMutationNode(t)) continue;
-              const tr = reasonFromTag(t.tagName) || (/^(class|style|hidden)$/.test(name) && t.querySelector && t.querySelector('img') ? 'attr-image-ancestor' : '');
+              const tr = reasonFromTag(t.tagName,t) || (/^(class|style|hidden)$/.test(name) && t.querySelector && t.querySelector('img') ? 'attr-image-ancestor' : '');
               if (tr && name) {
                 relevantCount += 1;
                 if (!reason) reason = 'attr-' + name;
@@ -9807,7 +10027,7 @@ function setupMutationObserver() {
               if (oldValue === newValue) continue;
             }
             if (isSelfMutationNode(t)) continue;
-            const tr = reasonFromTag(t.tagName) || (/^(class|style|hidden)$/.test(name) && t.querySelector && t.querySelector('img') ? 'attr-image-ancestor' : '');
+            const tr = reasonFromTag(t.tagName,t) || (/^(class|style|hidden)$/.test(name) && t.querySelector && t.querySelector('img') ? 'attr-image-ancestor' : '');
             if (tr && name) {
               relevantCount += 1;
               if (!reason) reason = 'attr-' + name;
