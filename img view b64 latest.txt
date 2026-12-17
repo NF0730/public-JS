@@ -13,7 +13,7 @@ javascript:(function(){
  * Reuse responsive class decisions within each synchronous CSS-rule pass.
  */
 const SCRIPT_NAME = 'img view b64';
-const SCRIPT_REV = '3.0.12';
+const SCRIPT_REV = '3.0.13';
 const BLANK_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
 const RUN_TOKEN = SCRIPT_NAME + ':' + SCRIPT_REV + ':' + Date.now() + ':' + Math.random();
 
@@ -1709,18 +1709,59 @@ function inBodyScope(el, scopePass) {
 
 // Exclude secondary content by semantic region, not image dimensions.
 const SECONDARY_CONTENT=/^(?:navigation|footer|breadcrumb|related|recommend(?:ed|ation|ations)?|ranking|popular|pickup|sidebar|widget|advert(?:isement|ising)?|ads?|sponsored|promo(?:tion)?|carouselads)$/i;
+function secondaryContentFlags(n) {
+  const words=String((n.getAttribute('class')||'')+' '+(n.id||'')).replace(/([a-z0-9])([A-Z])/g,'$1 $2').split(/[^a-zA-Z0-9]+/);
+  const tokens=words.filter(v=>SECONDARY_CONTENT.test(v)).map(v=>v.toLowerCase());
+  const role=!!(n.matches && n.matches('.menuInner,.globalMenu,.siteMenu,.relativeContents,[role="navigation"],[role="complementary"]'));
+  let label=false;
+  if(n.matches && n.matches('section,[role="region"],[role="complementary"]')){
+    const aria=n.getAttribute('aria-label')||'';
+    const heading=Array.from(n.children||[]).find(x=>/^H[2-6]$/.test(x.tagName));
+    label=/^(?:関連記事|関連ニュース|おすすめ(?:記事|商品)?|人気記事|ランキング|広告|related (?:articles|posts|stories)|recommended|popular (?:articles|posts)|advertisement)\s*[:：]?$/i.test((aria||heading?.textContent||'').trim());
+  }
+  return {tokens,role,label};
+}
+
 function inSecondaryContent(el) {
   for(let n=el;n && n.nodeType===1 && !/^(HTML|BODY)$/.test(n.tagName);n=n.parentElement){
-    const words=String((n.getAttribute('class')||'')+' '+(n.id||'')).replace(/([a-z0-9])([A-Z])/g,'$1 $2').split(/[^a-zA-Z0-9]+/);
-    if(words.some(v=>SECONDARY_CONTENT.test(v)))return true;
-    if(n.matches('.menuInner,.globalMenu,.siteMenu,.relativeContents,[role="navigation"],[role="complementary"]'))return true;
-    if(n.matches('section,[role="region"],[role="complementary"]')){
-      const label=n.getAttribute('aria-label')||'';
-      const heading=Array.from(n.children).find(x=>/^H[2-6]$/.test(x.tagName));
-      if(/^(?:関連記事|関連ニュース|おすすめ(?:記事|商品)?|人気記事|ランキング|広告|related (?:articles|posts|stories)|recommended|popular (?:articles|posts)|advertisement)\s*[:：]?$/i.test((label||heading?.textContent||'').trim()))return true;
-    }
+    const flags=secondaryContentFlags(n);
+    if(flags.tokens.length || flags.role || flags.label)return true;
   }
   return false;
+}
+
+// A recognized X iframe may carry Twitter's own `twitter-widget-N` class.
+// Exempt only that iframe's widget token; every excluded ancestor and every
+// explicit avoid-selector match still wins. This does not whitelist a wrapper.
+function isCanonicalXWidgetFrame(el) {
+  if(!el || el.tagName!=='IFRAME' || !el.closest)return false;
+  let recognized=false;
+  for(const attr of ['src','data-src','data-lazy-src']){
+    const raw=el.getAttribute(attr);
+    if(!raw)continue;
+    const resolved=resolveMediaReference(raw,location.href);
+    const info=resolved && getEmbedInfoFromIframe(resolved);
+    if(info && info.type==='X'){recognized=true;break;}
+  }
+  if(!recognized)return false;
+  const articleSelector=state.cfg.__articleSelector || '';
+  const article=articleSelector && el.closest(articleSelector);
+  if(!article || article===el)return false;
+  const avoidSelector=state.cfg.__avoidSelector || '';
+  if(avoidSelector){
+    const region=el.closest(avoidSelector);
+    if(region && !/^(HTML|BODY)$/.test(region.tagName))return false;
+  }
+  let sawWidget=false,reachedArticle=false;
+  for(let n=el;n && n.nodeType===1 && !/^(HTML|BODY)$/.test(n.tagName);n=n.parentElement){
+    const flags=secondaryContentFlags(n);
+    if(n===el){
+      if(!flags.tokens.length || flags.tokens.some(token=>token!=='widget') || flags.role || flags.label)return false;
+      sawWidget=true;
+    }else if(flags.tokens.length || flags.role || flags.label)return false;
+    if(n===article)reachedArticle=true;
+  }
+  return sawWidget && reachedArticle;
 }
 
 function inAvoidScope(el) {
@@ -1729,7 +1770,8 @@ function inAvoidScope(el) {
   if (!sel) return false;
   const region=el.closest(sel);
   // Document-wide classes can describe a page type, not an excluded region.
-  return !!(region && !/^(HTML|BODY)$/.test(region.tagName)) || inSecondaryContent(el);
+  if(region && !/^(HTML|BODY)$/.test(region.tagName))return true;
+  return inSecondaryContent(el) && !isCanonicalXWidgetFrame(el);
 }
 
 // Explicit image-file HTML viewer. Require the observed image path to
