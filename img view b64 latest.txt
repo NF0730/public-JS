@@ -13,7 +13,7 @@ javascript:(function(){
  * Reuse responsive class decisions within each synchronous CSS-rule pass.
  */
 const SCRIPT_NAME = 'img view b64';
-const SCRIPT_REV = '3.0.11';
+const SCRIPT_REV = '3.0.12';
 const BLANK_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
 const RUN_TOKEN = SCRIPT_NAME + ':' + SCRIPT_REV + ':' + Date.now() + ':' + Math.random();
 
@@ -37,6 +37,7 @@ const state = {
     nextId: 1,
     orderDirty: false,
     orderSources: new WeakMap(),
+    xOrderRefs: null,
     liveImageVisibility: new Map(),
     liveVisibilityDirty: false,
     visualGroups: [],
@@ -2448,6 +2449,35 @@ function displayOrder(it) {
 function keepEarlierMediaOrder(existing,item) {
   if (!existing.__orderPath || !item.__orderPath) return;
   if (existing.kind==='img' && item.kind==='img') rememberOrderSources(existing,item);
+  if (existing.embedType==='X' && item.embedType==='X') {
+    // A hidden fallback must not move the visible widget. Keep both live
+    // positions during the brief overlap, not the detached quote's old path.
+    if (!existing.__allHidden && item.__allHidden) return;
+    if (existing.__allHidden && !item.__allHidden) {
+      existing.__orderPage=item.__orderPage;
+      existing.__orderPath=item.__orderPath;
+      existing.__orderRef=item.__orderRef;
+      existing.pageLabel=item.pageLabel;
+      state.items.orderDirty=true;
+      if (existing.card) setTextIfChanged(existing.card.querySelector('.chip-page'),existing.pageLabel);
+      return;
+    }
+    if (!existing.__allHidden && (existing.__orderRef || item.__orderRef) &&
+        (!existing.__orderRef || !item.__orderRef || existing.__orderRef.deref()!==item.__orderRef.deref())) {
+      const refs=state.items.xOrderRefs || (state.items.xOrderRefs=new WeakSet());
+      for (const source of [existing,item]) {
+        const node=source.__orderRef && source.__orderRef.deref();
+        if (!node || refs.has(node)) continue;
+        refs.add(node);
+        const quote=node.closest('blockquote.twitter-tweet');
+        if (quote) refs.add(quote);
+      }
+      rememberOrderSources(existing,item);
+      const positions=state.items.orderSources.get(existing);
+      if (positions.length>8) state.items.orderSources.set(existing,
+        positions.filter(pos=>!pos.__orderRef || pos.__orderRef.deref()?.isConnected));
+    }
+  }
   if (existing.__orderRef && existing.__orderRef.deref() === (item.__orderRef && item.__orderRef.deref())) {
     existing.__orderPath=item.__orderPath;
     return;
@@ -2466,12 +2496,16 @@ function syncMediaOrder() {
   if (!state.items.orderDirty || !state.ui.grid || state.ui.disposed) return;
   state.items.orderDirty=false;
   try {
-    const cache=new WeakMap();
+    const cache=new WeakMap(), ranks=new Map();
     const cards=state.items.list.filter(it=>it.card && it.card.parentNode===state.ui.grid);
-    for (const it of cards) refreshMediaOrder(it,cache);
+    for (const it of cards) {
+      refreshMediaOrder(it,cache);
+      if (!state.crawl.linkSlots.size && it.embedType==='X' && state.items.orderSources.has(it)) {
+        refreshDisplayOrder(it,state.crawl.linkSlots,cache,ranks);
+      }
+    }
     // Rank the actual comparison operands, including off-grid visual anchors.
     // Do not refresh off-grid paths or retain ranks across crawl updates.
-    const ranks=new Map();
     if (state.crawl.linkSlots.size) {
       const slots=resolveLinkSlots(cache,ranks);
       for (const it of cards) refreshDisplayOrder(it,slots,cache,ranks);
@@ -2729,7 +2763,12 @@ function extractFromDocument(doc, source, baseUrl, responsiveHidden, viewerRoot)
       const src = fr.getAttribute(attr);
       if (!src) continue;
       const candidate = normalizeUrl(src, mediaBase);
-      const parsed = candidate && (getEmbedInfoFromIframe(resolveMediaReference(src, mediaBase) || candidate.abs) || getEmbedInfoFromIframe(candidate.abs));
+      if (!candidate) continue;
+      const rawFrame = resolveMediaReference(src, mediaBase);
+      const direct = rawFrame && getEmbedInfoFromIframe(rawFrame);
+      const parsed = direct || (rawFrame !== candidate.abs && getEmbedInfoFromIframe(candidate.abs));
+      // Generic URL unwrapping and host rewriting are not proof of an X widget.
+      if (!direct && parsed && parsed.type === 'X') continue;
       if (parsed && (fr.tagName !== 'SCRIPT' || parsed.type === 'NICO')) { abs = candidate; info = parsed; break; }
     }
     if (!info) return;
@@ -3064,7 +3103,11 @@ function makeItem(kind, url, meta, baseUrl) {
   const extraIdentity = kind === 'embed' && getAdditionalVideoInfo(item.openUrl);
   const imgurIdentity = kind === 'embed' && item.embedType === 'IMGUR' && getImgurPost(item.openUrl);
   const declaredDirect = directImgur && getImgurDirectMedia(meta.identityUrl);
-  item.dedupKey = imgurIdentity ? imgurIdentity.openUrl :
+  // The existing a[href] pass covers blockquote.twitter-tweet. Its permalink
+  // and the replacement widget resolve to the same decimal ID (not a Number).
+  const tweet = kind==='embed' && item.embedType==='X' &&
+    /^https:\/\/platform\.twitter\.com\/embed\/Tweet\.html\?id=(\d+)$/.exec(item.embedUrl);
+  item.dedupKey = tweet ? 'provider:X:'+tweet[1] : imgurIdentity ? imgurIdentity.openUrl :
     (extraIdentity ? 'provider:'+extraIdentity.type+':'+extraIdentity.identity :
     canonicalMediaKey(media ? (declaredDirect ? declaredDirect.url : (directImgur ? concrete : (meta.identityUrl || concrete))) : item.abs, kind));
   item.__thumbScore = 0;
@@ -8353,9 +8396,10 @@ function getEmbedInfoFromIframe(srcAbs) {
   const host = u.hostname.toLowerCase();
   const path = u.pathname || '';
   if (!/^https?:$/.test(u.protocol) || u.username || u.password) return null;
-  if (host === 'platform.twitter.com' && /^\/embed\/Tweet\.html$/i.test(path)) {
-    const id = u.searchParams.get('id');
-    if (id && /^\d+$/.test(id)) {
+  if (host === 'platform.twitter.com' && /^\/embed\/(?:Tweet|index)\.html$/i.test(path)) {
+    const ids = u.searchParams.getAll('id');
+    const id = ids[0];
+    if (ids.length===1 && id && /^\d+$/.test(id)) {
       return {
         type: 'X',
         embedUrl: 'https://platform.twitter.com/embed/Tweet.html?id=' + id,
@@ -9938,6 +9982,9 @@ function setupMutationObserver() {
         return;
       }
       mutations = external;
+      const xRefs=state.items.xOrderRefs;
+      if (xRefs && mutations.some(m=>m.type==='childList' &&
+          Array.prototype.some.call(m.removedNodes,n=>xRefs.has(n)))) markLinkOrderDirty();
       if (state.crawl.linkSlots.size && mutations.some(m=>m.type==='childList' &&
           Array.prototype.some.call(m.removedNodes,n=>n.nodeType===1 &&
             (n.tagName==='A' || n.tagName==='IMG' || (n.childElementCount && n.querySelector('a[href],img')))))) markLinkOrderDirty();
