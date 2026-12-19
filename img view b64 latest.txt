@@ -13,13 +13,18 @@ javascript:(function(){
  * Reuse responsive class decisions within each synchronous CSS-rule pass.
  */
 const SCRIPT_NAME = 'img view b64';
-const SCRIPT_REV = '3.0.14';
+const SCRIPT_REV = '3.0.16';
+const IMAGE_ATTR={width:'width',height:'height',sizes:'sizes',original:'data-original',lazy:'data-lazy',data:'data-src',set:'srcset',lazySet:'data-srcset',src:'src'};
+const SOURCE_ATTR={sizes:IMAGE_ATTR.sizes,type:'type',media:'media',set:IMAGE_ATTR.set,lazySet:IMAGE_ATTR.lazySet,src:IMAGE_ATTR.src};
 const BLANK_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
 const RUN_TOKEN = SCRIPT_NAME + ':' + SCRIPT_REV + ':' + Date.now() + ':' + Math.random();
 
 const state = {
   runToken: RUN_TOKEN,
   runtime: null,
+  initialPending: false,
+  ending: null,
+  scrollLease: null,
   cfg: {},
   env: {},
   perf: {
@@ -181,6 +186,11 @@ const state = {
     viewerNumbers: new Map(),
     responsiveCss: new Map(),
     responsiveCssBytes: 0,
+    cssAttempts: 0,
+    cssSubmitted: 0,
+    admission: '',
+    cssPending: 0,
+    submitted: 0,
     visited: new Set(),
     inFlight: 0,
     limit: 0,
@@ -367,6 +377,11 @@ function getRuntimeStats() {
     noise: items.noiseCount || 0,
     crawlStarted: !!crawl.started,
     crawlDone: !!crawl.done,
+    crawlSubmitted: crawl.submitted,
+    cssAttempts: crawl.cssAttempts,
+    cssSubmitted: crawl.cssSubmitted,
+    cssPending: crawl.cssPending,
+    cssAcceptedBytes: crawl.responsiveCssBytes,
     crawlVisited: crawl.visited ? crawl.visited.size : 0,
     crawlQueue: typeof crawlQueueLength === 'function' ? crawlQueueLength() : 0,
     crawlInFlight: crawl.inFlight || 0,
@@ -378,16 +393,21 @@ function getRuntimeStats() {
   return stats;
 }
 
-function isRunCurrent() {
-  if (!state || !state.runToken || (state.abort && state.abort.aborted)) return false;
-  try {
-    const runtime = window[FMP_RUNTIME_KEY];
-    if (!runtime || runtime.runToken !== state.runToken) return false;
-    const root = document.getElementById(ROOT_ID);
-    return !!root && (!state.ui || !state.ui.root || state.ui.root === root);
-  } catch (e) {
+function ownsRun() {
+  return !!state.runtime && window[FMP_RUNTIME_KEY] === state.runtime;
+}
+
+function checkShell() {
+  if (state.ending || state.ui.disposed) return false;
+  if (!ownsRun() || !state.ui.root?.isConnected || document.getElementById(ROOT_ID) !== state.ui.root) {
+    disposeRun('root-lost');
     return false;
   }
+  return true;
+}
+
+function isRunCurrent() {
+  return !state.abort.aborted && checkShell();
 }
 
 function publishRuntime() {
@@ -397,17 +417,13 @@ function publishRuntime() {
     runtime.rev = SCRIPT_REV;
     runtime.runToken = state.runToken;
     runtime.isActive = function() {
-      return !!document.getElementById(ROOT_ID);
+      return ownsRun() && !state.ending && !!state.ui.root && document.getElementById(ROOT_ID) === state.ui.root;
     };
     runtime.isRunning = function() {
-      return !!window.__FMP_RUNNING__;
+      return ownsRun() && !!window.__FMP_RUNNING__;
     };
     runtime.getStats = getRuntimeStats;
-    runtime.dispose = function() {
-      try { abortAll('runtime-dispose'); } catch (e) {}
-      try { cleanupUi(); } catch (e) {}
-      try { finalize('ok', { reason: 'runtime-dispose' }); } catch (e) {}
-    };
+    runtime.dispose = function() { disposeRun('runtime-dispose'); };
     state.runtime = runtime;
     window[FMP_RUNTIME_KEY] = runtime;
     window[FMP_STATUS_KEY] = getRuntimeStats();
@@ -428,6 +444,7 @@ function publishDebugGlobals() {
   window.__FMP_APPLY_ERROR_VIS__ = applyErrorVis;
   if (perfEnabled()) window.__FMP_PERF__ = state.perf;
   window.__FMP_LB_OPEN__ = function(idOrIndex) {
+    if (!checkShell()) return;
     if (typeof idOrIndex === 'number') {
       buildLightboxList();
       if (idOrIndex >= 0 && idOrIndex < state.lb.list.length) {
@@ -745,15 +762,15 @@ function cleanupUi() {
   state.ui.onVisibilityChange = null;
   state.ui.onPageShow = null;
   state.ui.onFocus = null;
-  unlockPage(state);
+  if (ownsRun()) unlockPage(state);
   if (state.ui.root && state.ui.root.parentNode) {
     state.ui.root.parentNode.removeChild(state.ui.root);
   }
   state.ui.root = null;
-  setActiveMarker(false);
+  if (ownsRun()) setActiveMarker(false);
   perfMarkOnce('cleanup.end');
   perfEnd('cleanup', cleanupStartedAt);
-  clearDebugGlobals();
+  if (ownsRun()) clearDebugGlobals();
 }
 
 function guardAndCleanup() {
@@ -761,6 +778,8 @@ function guardAndCleanup() {
     const previousRuntime = window[FMP_RUNTIME_KEY];
     if (previousRuntime && typeof previousRuntime.dispose === 'function') {
       previousRuntime.dispose();
+      // A completion listener may already have started another generation.
+      if (window[FMP_RUNTIME_KEY] && window[FMP_RUNTIME_KEY] !== previousRuntime) return false;
     }
   } catch (e) {}
   try {
@@ -799,25 +818,61 @@ function guardAndCleanup() {
   window.__FMP_RUNNING__ = true;
   setActiveMarker(true);
   publishRuntime();
+  return true;
 }
 
 let finalizeOnce = false;
 function finalize(status, detail) {
   if (finalizeOnce) return;
   finalizeOnce = true;
-  window.__FMP_RUNNING__ = false;
-  try {
-    if (window[FMP_RUNTIME_KEY]) publishRuntime();
-  } catch (e) {}
-  const reason = detail && detail.reason ? String(detail.reason) : '';
-  const terminalCleanup = status === 'error' || reason === 'closed' || reason === 'runtime-dispose';
-  if (terminalCleanup) {
-    try { abortAll(reason || status); } catch (e) {}
-    disconnectMutationObserver();
-    stopWatchdog();
+  if (ownsRun()) {
+    window.__FMP_RUNNING__ = false;
+    try { window[FMP_STATUS_KEY] = getRuntimeStats(); } catch (e) {}
+    try { updateProgress('idle', status); } catch (e) {}
   }
-  updateProgress('idle', status);
-  publishPayloadCompletion(status, detail || {});
+  publishPayloadCompletion(status, detail);
+}
+
+// Invalidate before aborting; release page ownership before notifying listeners.
+// An already-notified run can still own a boost, UI, and page lock.
+function disposeRun(reason, error) {
+  if (state.ending) return;
+  state.ending = {reason, failed:arguments.length > 1, message:String(error || '')};
+  if (state.ending.failed) state.log.push?.('error', reason + ': ' + state.ending.message);
+  state.ui.shellObserver?.disconnect();
+  state.ui.shellObserver = null;
+  clearTimeout(state.ui.shellTimer);
+  abortAll(reason);
+  if (ownsRun()) window.__FMP_RUNNING__ = false;
+  try { cleanupUi(); }
+  finally {
+    if (ownsRun()) {
+      unlockPage(state);
+      setActiveMarker(false);
+      clearDebugGlobals();
+    }
+    state.ending.cleaned = true;
+    maybeFinalize();
+  }
+}
+
+/* Shell lifetime is independent of the acquisition observer (stopped by STOP). */
+function watchShell() {
+  const observer = state.ui.shellObserver = new MutationObserver(checkShell);
+  observer.observe(state.ui.root, {attributes:true, attributeFilter:['id']});
+  for (let node = state.ui.root.parentNode; node; node = node.parentNode) {
+    observer.observe(node, {childList:true});
+  }
+  state.ui.shellTimer = setTimeout(function() {
+    if (!checkShell()) return;
+    if (isUiVisible(state)) {
+      perfMarkOnce('shell.visible');
+      lockPage(state);
+    } else {
+      disposeRun('panel-not-visible', 'panel not visible');
+      if (!window[FMP_RUNTIME_KEY]) showBootBadgeGlobal('panel not visible (scroll restored)');
+    }
+  }, 800);
 }
 
 /* [01] env/device判定 */
@@ -940,7 +995,7 @@ function initCfg() {
     moMaxMutations: 80,
     moBatchRoots: false,
     moObserveAttributes: true,
-    moAttrFilter: ['src','srcset','data-src','data-srcset','href','style','class','poster','data-poster','data-thumbnail','data-thumb','data-preview-image','data-lazy-src','hidden','data-id','data-href'],
+    moAttrFilter: [...new Set([...Object.values(IMAGE_ATTR),...Object.values(SOURCE_ATTR)]),'aria-hidden','aria-label','title','alt','rel','open','href','style','class','poster','data-poster','data-thumbnail','data-thumb','data-preview-image','data-lazy-src','hidden','data-id','data-href'],
     wdEnabled: true,
     wdTickMs: 1200,
     wdStallMsThumb: 9000,
@@ -1065,6 +1120,7 @@ function initLogger() {
     } catch (e) {
       ok = false;
     }
+    if (!checkShell()) return;
     if (ok) {
       flashLogButton();
       setInfoTemp('コピー成功', 900);
@@ -1081,24 +1137,32 @@ function makeController() {
   return c;
 }
 
+function requestAbort(controller) {
+  try { controller.abort(); }
+  catch (e) { state.log.push?.('cleanup', 'abort: ' + e); }
+}
+
 function abortAll(reason) {
   if (state.abort.aborted) return;
   state.abort.aborted = true;
   state.abort.reason = reason || 'abort';
-  perfCount('abort');
+  const c = state.crawl;
+  c.stop = true;
+  clearTimeout(c.timer);
+  c.timer = 0;
+  c.queue.length = c.queueHead = 0;
+  c.queueDedup.clear();
+  c.queuePriority.clear();
+  restoreLazyScroll();
+  state.wakeLazy?.();
   disconnectMutationObserver();
   stopWatchdog();
-  state.crawl.stop = true;
-  if (state.crawl.timer) {
-    clearTimeout(state.crawl.timer);
-    state.crawl.timer = 0;
-  }
-  state.log.push('abort', 'reason=' + state.abort.reason + ' visited=' + state.crawl.visited.size + ' inFlight=' + state.crawl.inFlight + ' errors=' + state.items.errorCount);
-  state.abort.controllers.forEach(function(c) {
-    try { c.abort(); } catch (e) {}
-  });
-  state.abort.controllers.clear();
-  updateProgress('idle', 'abort');
+  // Only the owning job removes its controller on settlement.
+  for (const controller of state.abort.controllers) requestAbort(controller);
+  perfCount('abort');
+  state.log.push?.('abort', 'reason=' + state.abort.reason + ' reserved=' + c.visited.size + ' submitted=' + c.submitted + ' inFlight=' + c.inFlight);
+  if (!state.ending) updateProgress('idle', 'stopped');
+  maybeFinalize();
 }
 
 /* [05] url/canon */
@@ -1581,7 +1645,7 @@ function matchesFilterKey(item, key) {
 }
 
 function passesFilter(item) {
-  return matchesFilterKey(item, state.filter.key || 'ALL');
+  return matchesFilterKey(item, state.filter?.key || 'ALL');
 }
 
 function createFilterCounts() {
@@ -1621,7 +1685,7 @@ function collectFilterCounts() {
 
 function applyFilterSort() {
   if (state.ui.disposed || !state.ui.grid) return;
-  if (!state.items.orderDirty || !state.crawl.linkSlots.size) {
+  if (!state.items.orderDirty) {
     for (const group of state.items.visualGroups) if (group.length>1) refreshVisualGroup(group);
   }
   syncMediaOrder();
@@ -1635,10 +1699,15 @@ function applyFilterSort() {
     const show = !reason;
     const card = it.card;
     if (card) {
+      if(it.__listUpgradePreview && !show){
+        if(it.__thumbCtx)it.__thumbCtx.abort('hidden');
+        it.__listUpgradePreview='';
+      }
       if (it.__failed) {
         if (card.parentNode) card.parentNode.removeChild(card);
       } else {
         if (card.classList.contains('is-hidden') === show) card.classList.toggle('is-hidden', !show);
+        if(show && it.__listPreviewUrl)queueOriginalUpgrade(it);
       }
     }
     it.__hideReason = reason;
@@ -1688,6 +1757,7 @@ function updateChipUI(precomputedCounts) {
 }
 
 function setFilter(key, opts) {
+  if (!checkShell()) return;
   state.filter = { key: key, opts: opts || {} };
   window.__FMP_FILTER__ = state.filter;
   applyFilterSort();
@@ -1891,8 +1961,8 @@ function getCollectScopeInfo(el, strictBody, scopePass) {
 }
 
 function getImgSize(img) {
-  const w = img.naturalWidth || parseInt(img.getAttribute('width') || 0, 10) || 0;
-  const h = img.naturalHeight || parseInt(img.getAttribute('height') || 0, 10) || 0;
+  const w = img.naturalWidth || parseInt(img.getAttribute(IMAGE_ATTR.width) || 0, 10) || 0;
+  const h = img.naturalHeight || parseInt(img.getAttribute(IMAGE_ATTR.height) || 0, 10) || 0;
   return { w: w, h: h };
 }
 
@@ -1987,28 +2057,58 @@ function liveImageSourceElement(el,cache) {
   return el;
 }
 
+// Entries double as revocable order evidence. Neither direction owns a DOM node.
+const liveSourcesByElement=new WeakMap();
+function retireImageSources(el){
+  const entries=liveSourcesByElement.get(el);
+  if(!entries)return;
+  liveSourcesByElement.delete(el);
+  for(const [url,entry] of entries){
+    entry.retired=true;
+    const rec=state.items.liveImageVisibility.get(url);
+    if(!rec)continue;
+    const i=rec.sources.indexOf(entry);
+    if(i>=0)rec.sources.splice(i,1);
+    if(!rec.sources.length && !rec.uncertain)state.items.liveImageVisibility.delete(url);
+  }
+  state.items.liveVisibilityDirty=true;
+  state.items.orderDirty=true;
+}
+
 function noteLiveImageVisibility(url,el,hidden) {
-  if(!url || !el)return;
+  if(!url || !el || typeof WeakRef!=='function')return;
+  let entries=liveSourcesByElement.get(el);
+  if(!entries)liveSourcesByElement.set(el,entries=new Map());
+  let entry=entries.get(url);
+  if(entry){
+    if(entry.hidden!==hidden){entry.hidden=hidden;state.items.liveVisibilityDirty=true;}
+    return entry;
+  }
+  entry={ref:new WeakRef(el),hidden};
+  entries.set(url,entry);
   const map=state.items.liveImageVisibility;
   let rec=map.get(url);
   if(!rec){
-    if(map.size>=4096)return;
+    if(map.size>=4096)return entry;
     rec={sources:[],uncertain:false};map.set(url,rec);
   }
-  if(rec.uncertain)return;
-  const existing=rec.sources.find(v=>v.ref && v.ref.deref()===el);
-  if(existing){
-    if(existing.hidden!==hidden){existing.hidden=hidden;state.items.liveVisibilityDirty=true;}
-  }else if(typeof WeakRef==='function' && rec.sources.length<8){
-    rec.sources.push({ref:new WeakRef(el),hidden});state.items.liveVisibilityDirty=true;
-  }else{
-    rec.uncertain=true;state.items.liveVisibilityDirty=true;
-  }
+  if(rec.sources.length<8)rec.sources.push(entry);
+  else rec.uncertain=true;
+  state.items.liveVisibilityDirty=true;
+  return entry;
 }
 
 function isExcludedLiveImage(url) {
   const rec=state.items.liveImageVisibility.get(url);
-  return !!(rec && !rec.uncertain && rec.sources.length && rec.sources.every(v=>v.hidden));
+  if(!rec || rec.uncertain)return false;
+  let found=false;
+  for(const entry of rec.sources){
+    const el=entry.ref.deref();
+    if(!el || !el.isConnected || el.ownerDocument!==document)continue;
+    if(!entry.hidden)return false;
+    found=true;
+  }
+  return found; // no live evidence: keep the historical card
 }
 
 function isSourceSuppressed(item) {
@@ -2021,13 +2121,24 @@ function reconcileLiveImageVisibility() {
   let changed=false;
   for(const item of state.items.list){
     if(item.kind!=='img')continue;
-    const hidden=isExcludedLiveImage(item.requestUrl);
+    const hidden=isExcludedLiveImage(item.requestUrl) || isExcludedLiveImage(getDisplayUrl(item));
+    if(item.__listPreviewUrl && isExcludedLiveImage(item.__listPreviewUrl)){
+      if(item.__thumbCtx)item.__thumbCtx.abort('preview-hidden');
+      item.__listPreviewUrl=item.__listUpgradePreview='';
+      item.__thumbLoaded=false;
+      forgetVisualFingerprint(item);
+      if(item.__thumbImg){
+        item.__thumbImg.src=BLANK_GIF;
+        item.__thumbImg.dataset.src=getDisplayUrl(item);
+        if(!hidden)thumbEnqueue(item);
+      }
+    }
     if(hidden===!!item.__sourceSuppressed)continue;
     item.__sourceSuppressed=hidden;changed=true;
     if(item.card && hidden)item.card.classList.add('is-hidden');
     if(hidden && item.__thumbLoading && item.__thumbCtx && item.__thumbCtx.abort){
       item.__thumbCtx.abort('source-css-hidden');
-      if(item.__thumbImg)item.__thumbImg.src=BLANK_GIF;
+      if(item.__thumbImg && !item.__thumbLoaded)item.__thumbImg.src=BLANK_GIF;
     }
   }
   if(changed){
@@ -2170,26 +2281,26 @@ function collectImageUrls(img, baseUrl) {
   }
   // Explicit originals and lazy srcsets may be present before the live
   // element has selected a real source. Never use a detached DOM's .src.
-  add(img.getAttribute('data-original'));
+  add(img.getAttribute(IMAGE_ATTR.original));
   if (picture && img.ownerDocument === document && img.currentSrc) add(img.currentSrc);
   if (img.ownerDocument !== document || !img.currentSrc) {
     if (picture) for (const source of picture.children) {
       if (source === img) break;
       if (source.tagName !== 'SOURCE') continue;
-      const type = source.getAttribute('type') || '';
+      const type = source.getAttribute(SOURCE_ATTR.type) || '';
       if (type && !/^image\/(?:jpeg|png|gif|webp|avif|bmp)$/i.test(type)) continue;
-      const media = source.getAttribute('media');
+      const media = source.getAttribute(SOURCE_ATTR.media);
       if (media && (!window.matchMedia || !window.matchMedia(media).matches)) continue;
-      const candidate = pickBestFromSrcset(source.getAttribute('data-srcset') || source.getAttribute('srcset'));
+      const candidate = pickBestFromSrcset(source.getAttribute(SOURCE_ATTR.lazySet) || source.getAttribute(SOURCE_ATTR.set));
       if (candidate && isImgTagCandidateUrl(resolveMediaReference(candidate, baseUrl))) { add(candidate); break; }
     }
   }
-  add(pickBestFromSrcset(img.getAttribute('data-srcset')));
-  add(pickBestFromSrcset(img.getAttribute('srcset')));
-  add(img.getAttribute('data-src'));
-  add(img.getAttribute('data-lazy'));
+  add(pickBestFromSrcset(img.getAttribute(IMAGE_ATTR.lazySet)));
+  add(pickBestFromSrcset(img.getAttribute(IMAGE_ATTR.set)));
+  add(img.getAttribute(IMAGE_ATTR.data));
+  add(img.getAttribute(IMAGE_ATTR.lazy));
   if (img.ownerDocument === document) add(img.currentSrc);
-  add(img.getAttribute('src'));
+  add(img.getAttribute(IMAGE_ATTR.src));
   return urls;
 }
 
@@ -2340,7 +2451,7 @@ function recordCrawlPageOrder(url,parent,priority,index) {
 
 function refreshMediaOrder(item,cache) {
   const el = item.__orderRef && item.__orderRef.deref();
-  if (el && el.isConnected && el.ownerDocument === document) item.__orderPath = mediaOrderPath(el,cache);
+  if (!item.__orderEvidence?.retired && el && el.isConnected && el.ownerDocument === document) item.__orderPath = mediaOrderPath(el,cache);
 }
 
 function mediaPageRank(item, ranks) {
@@ -2438,12 +2549,13 @@ function resolveLinkSlots(cache,ranks) {
     result.set(key,pos);
     pending.push(key);
   };
+  const hiddenCache=new WeakMap();
   for (const [key,list] of state.crawl.linkSlots) {
     for (const source of list) {
       if (source.__orderRef) {
         const el=source.__orderRef.deref();
         if (!el || !el.isConnected || el.ownerDocument!==document || !el.parentElement ||
-            (el.href!==source.href && normalizeCrawlUrl(el.href)!==key)) continue;
+            isOriginallyHidden(el,hiddenCache) || (el.href!==source.href && normalizeCrawlUrl(el.href)!==key)) continue;
         source.__orderPath=mediaOrderPath(el,cache);
       }
       offer(key,{__orderPage:source.__orderPage,__orderPath:source.__orderPath.concat(-1,0)});
@@ -2478,22 +2590,31 @@ function rememberOrderSources(existing,item) {
   let list=sources.get(existing);
   if (!list) { list=[]; sources.set(existing,list); }
   for (const it of [existing,item]) {
+    const evidence=it.__orderEvidence;
+    if(evidence && evidence.retired)continue;
     const page=it.__orderPage, ref=it.__orderRef, path=it.__orderPath;
     const old=list.find(x=>ref ? x.__orderRef && x.__orderRef.deref()===ref.deref() : !x.__orderRef && x.__orderPage===page);
-    if (!old) list.push({__orderPage:page,__orderPath:path,__orderRef:ref});
-    else if (ref || compareOrderPath(path,old.__orderPath)<0) old.__orderPath=path;
+    if (!old) list.push({__orderPage:page,__orderPath:path,__orderRef:ref,__orderEvidence:evidence});
+    else if (ref || compareOrderPath(path,old.__orderPath)<0){
+      old.__orderPath=path;old.__orderEvidence=evidence;
+    }
   }
   if (existing.card && state.crawl.linkSlots.size && (item.source==='crawl' || existing.source==='crawl')) markLinkOrderDirty();
 }
 
 function refreshDisplayOrder(it,slots,cache,ranks) {
-  const sources=state.items.orderSources.get(it);
+  let sources=state.items.orderSources.get(it);
+  if(sources && it.kind==='img'){
+    sources=sources.filter(src=>!src.__orderRef || (src.__orderRef.deref()?.isConnected && !src.__orderEvidence?.retired));
+    state.items.orderSources.set(it,sources);
+  }
   if (!sources && !slots.has(it.__orderPage)) {
     it.__displayOrder=null;
     return;
   }
   let best=null;
   for (const src of sources || [it]) {
+    if(src.__orderEvidence?.retired || src.__orderEvidence?.hidden)continue;
     if (sources && src.__orderRef) {
       const el=src.__orderRef.deref();
       if (!el || !el.isConnected || el.ownerDocument!==document) continue;
@@ -2551,12 +2672,14 @@ function keepEarlierMediaOrder(existing,item) {
   }
   if (existing.__orderRef && existing.__orderRef.deref() === (item.__orderRef && item.__orderRef.deref())) {
     existing.__orderPath=item.__orderPath;
+    existing.__orderEvidence=item.__orderEvidence;
     return;
   }
   if (compareMediaOrder(item,existing) < 0) {
     existing.__orderPage=item.__orderPage;
     existing.__orderPath=item.__orderPath;
     existing.__orderRef=item.__orderRef;
+    existing.__orderEvidence=item.__orderEvidence;
     existing.pageLabel=item.pageLabel;
     state.items.orderDirty=true;
     if (existing.card) setTextIfChanged(existing.card.querySelector('.chip-page'),existing.pageLabel);
@@ -2569,19 +2692,12 @@ function syncMediaOrder() {
   try {
     const cache=new WeakMap(), ranks=new Map();
     const cards=state.items.list.filter(it=>it.card && it.card.parentNode===state.ui.grid);
-    for (const it of cards) {
+    const slots=state.crawl.linkSlots.size ? resolveLinkSlots(cache,ranks) : state.crawl.linkSlots;
+    for(const it of cards){
       refreshMediaOrder(it,cache);
-      if (!state.crawl.linkSlots.size && hasReplaceableEmbedSource(it) && state.items.orderSources.has(it)) {
-        refreshDisplayOrder(it,state.crawl.linkSlots,cache,ranks);
-      }
+      refreshDisplayOrder(it,slots,cache,ranks);
     }
-    // Rank the actual comparison operands, including off-grid visual anchors.
-    // Do not refresh off-grid paths or retain ranks across crawl updates.
-    if (state.crawl.linkSlots.size) {
-      const slots=resolveLinkSlots(cache,ranks);
-      for (const it of cards) refreshDisplayOrder(it,slots,cache,ranks);
-      for (const group of state.items.visualGroups) if (group.length>1) refreshVisualGroup(group,ranks);
-    }
+    for(const group of state.items.visualGroups)if(group.length>1)refreshVisualGroup(group,ranks);
     cards.sort((a,b)=>compareMediaOrder(displayOrder(a.__visualOrder || a),displayOrder(b.__visualOrder || b),ranks) || a.index-b.index);
     let cursor=state.ui.grid.firstElementChild;
     for (const it of cards) {
@@ -2612,7 +2728,9 @@ function extractFromDocument(doc, source, baseUrl, responsiveHidden, viewerRoot)
         const hidden=(meta.origHidden || el!==meta.el) && (isLiveCssHidden(el,cssHiddenCache) || (el!==meta.el && isLiveCssHidden(meta.el,cssHiddenCache)));
         const observed=resolveMediaReference(url,meta.mediaBase || base);
         for(const v of [observed,meta.identityUrl].concat(meta.pictureFallbackUrls || [])){
-          if(v)noteLiveImageVisibility(v,el,!!hidden);
+          if(!v)continue;
+          const evidence=noteLiveImageVisibility(v,meta.el,!!hidden);
+          if(v===observed)meta.orderEvidence=evidence;
         }
         if(hidden)return null;
       }
@@ -2650,6 +2768,7 @@ function extractFromDocument(doc, source, baseUrl, responsiveHidden, viewerRoot)
   };
   const imgs = queryAllIncludingRoot(doc, 'img');
   imgs.forEach(function(img) {
+    retireImageSources(img);
     if (responsiveHidden && responsiveHidden.has(img)) return;
     const scopeInfo = getScopedInfo(img);
     if (scopeInfo.skip || isNavigationThumbnail(img,baseUrl,mediaBase)) return;
@@ -2720,6 +2839,7 @@ function extractFromDocument(doc, source, baseUrl, responsiveHidden, viewerRoot)
   });
 
   const links = queryAllIncludingRoot(doc, 'a[href]');
+  for(const a of links)retireImageSources(a);
   links.forEach(function(a) {
     const scopeInfo = getScopedInfo(a);
     if (scopeInfo.skip) return;
@@ -2911,18 +3031,30 @@ function extractFromDocument(doc, source, baseUrl, responsiveHidden, viewerRoot)
   return items;
 }
 
-async function unlockLazy() {
-  if (!document.body) return;
-  const startY = window.scrollY || 0;
-  const maxY = Math.max((document.documentElement.scrollHeight || 0) - window.innerHeight, 0);
-  const steps = state.cfg.lazyScrollSteps;
-  for (let i = 1; i <= steps; i += 1) {
-    if (state.abort.aborted) return;
-    window.scrollTo(0, Math.round(maxY * (i / steps)));
-    await sleep(state.cfg.lazyDelayMs);
+function atLazyPosition(lease) {
+  return ownsRun() && window.scrollX === lease.x && window.scrollY === lease.y;
+}
+function restoreLazyScroll() {
+  const lease = state.scrollLease;
+  state.scrollLease = null;
+  if (lease && atLazyPosition(lease)) {
+    try { window.scrollTo({left:lease.left, top:lease.top, behavior:'instant'}); } catch (e) {}
   }
-  window.scrollTo(0, startY);
-  await sleep(state.cfg.lazyDelayMs);
+}
+async function unlockLazy() {
+  if (!document.body || !isRunCurrent()) return;
+  const left = window.scrollX, top = window.scrollY;
+  const maxY = Math.max(document.documentElement.scrollHeight - window.innerHeight, 0);
+  const steps = state.cfg.lazyScrollSteps;
+  try {
+    for (let i = 1; i <= steps; i++) {
+      if (!isRunCurrent() || (state.scrollLease && !atLazyPosition(state.scrollLease))) return;
+      window.scrollTo({left, top:Math.round(maxY * i / steps), behavior:'instant'});
+      state.scrollLease = {left, top, x:window.scrollX, y:window.scrollY};
+      await sleep(state.cfg.lazyDelayMs);
+    }
+  } finally { restoreLazyScroll(); }
+  if (isRunCurrent()) await sleep(state.cfg.lazyDelayMs);
 }
 
 function parseCssUrls(value) {
@@ -3183,6 +3315,7 @@ function makeItem(kind, url, meta, baseUrl) {
     pageUrl: pageUrl,
     pageLabel: computePageLabel(pageUrl),
     __orderPage: normalizeCrawlUrl(pageUrl) || pageUrl,
+    __orderEvidence: meta.orderEvidence,
     __orderPath: meta.orderPath || mediaOrderPath(meta.el,new WeakMap()),
     __orderRef: meta.el && meta.el.ownerDocument === document && typeof WeakRef === 'function' ? new WeakRef(meta.el) : null,
     index: state.items.list.length,
@@ -3309,9 +3442,14 @@ function buildDupClusterDetail(item, maxUrls) {
 }
 
 function mergeBest(target, candidate) {
+  if(target.__listUpgradePreview && target.requestUrl!==candidate.requestUrl){
+    if(target.__thumbCtx)target.__thumbCtx.abort('superseded');
+    target.__listUpgradePreview='';
+  }
+  if(target.requestUrl!==candidate.requestUrl)target.__upgradeFailedFor='';
   const keepId = target.id;
   const keepIndex = target.index;
-  const keepOrder = [target.__orderPage,target.__orderPath,target.__orderRef,target.pageLabel];
+  const keepOrder = [target.__orderPage,target.__orderPath,target.__orderRef,target.__orderEvidence,target.pageLabel];
   const keepCard = target.card;
   const keepDup = target.dupCount || 1;
   const keepUrl = target.url;
@@ -3351,7 +3489,7 @@ function mergeBest(target, candidate) {
   if(keepPreviewSize)[target.width,target.height]=keepPreviewSize;
   target.id = keepId;
   target.index = keepIndex;
-  [target.__orderPage,target.__orderPath,target.__orderRef,target.pageLabel] = keepOrder;
+  [target.__orderPage,target.__orderPath,target.__orderRef,target.__orderEvidence,target.pageLabel] = keepOrder;
   target.card = keepCard;
   target.dupCount = keepDup;
   if (!target.embedType && keepEmbedType) target.embedType = keepEmbedType;
@@ -3891,50 +4029,154 @@ function canStreamResponse(res) {
   return !!(res && res.body && typeof res.body.getReader === 'function' && typeof TextDecoder === 'function');
 }
 
-async function readResponseTextLimited(res, maxChars, maxBytes) {
-  const limit = Math.max(1, maxChars || 300000);
-  const byteLimit = Math.max(0, maxBytes || 0);
-  if (!canStreamResponse(res)) {
-    const text = await res.text();
-    return String(text || '').slice(0, limit);
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let text = '';
-  let totalBytes = 0;
-  let cappedByBytes = false;
+// Abort releases the application wait even if a platform promise stalls.
+// A fetch resolving after withdrawal still transfers an unwanted body to us.
+function interruptible(work, signal, late) {
+  return new Promise((resolve, reject) => {
+    let withdrawn = false;
+    const stop = () => { withdrawn = true; reject(new Error('aborted')); };
+    if (signal.aborted) stop();
+    else signal.addEventListener('abort', stop, {once:true});
+    Promise.resolve(work).then(value => {
+      signal.removeEventListener('abort', stop);
+      if (withdrawn) { if (late) late(value); }
+      else resolve(value);
+    }, error => {
+      signal.removeEventListener('abort', stop);
+      reject(error);
+    });
+  });
+}
+
+// Document lifetime, not runtime lifetime. Store only counters, never a run,
+// controller, promise or waiter. No fallback pool if publication fails.
+const debtKey = Symbol.for('FMP.crawl.ownership.1');
+function capacity(lane, reserve=false, report=true) {
+  const limit = lane === 'html' ? 2 : RESPONSIVE_CSS_MAX;
+  let reason = lane + '-ownership-unavailable';
   try {
-    while (text.length < limit) {
-      const chunk = await reader.read();
-      if (!chunk || chunk.done) break;
-      const value = chunk.value;
-      if (value) {
-        totalBytes += Number(value.byteLength || value.length || 0);
-      }
-      if (byteLimit && totalBytes > byteLimit) {
-        cappedByBytes = true;
-        try { await reader.cancel('fmp-byte-cap'); } catch (e) {}
-        break;
-      }
-      text += decoder.decode(value, { stream: true });
-      if (text.length >= limit) {
-        try { await reader.cancel('fmp-char-cap'); } catch (e) {}
-        break;
-      }
+    if (!Object.prototype.hasOwnProperty.call(document, debtKey)) {
+      Object.defineProperty(document, debtKey, {value:Object.seal({html:0,css:0})});
     }
-    text += decoder.decode();
+    const slot = Object.getOwnPropertyDescriptor(document, debtKey);
+    const pool = slot.value, count = Object.getOwnPropertyDescriptor(pool, lane);
+    if (!slot.configurable && !slot.writable && Object.isSealed(pool) && count.writable &&
+        Number.isInteger(count.value) && count.value >= 0 && count.value <= limit) {
+      if (count.value < limit) {
+        if (!reserve) return true;
+        pool[lane]++;
+        let held = true;
+        return () => { if (held) { held = false; pool[lane]--; } };
+      }
+      reason = lane + '-ownership-full';
+    }
+  } catch (e) {}
+  if (report) {
+    state.crawl.admission = reason;
+    state.log.push('crawl', 'blocked ' + reason);
+    updateInfo();
+  }
+  return false;
+}
+
+function unlockReader(job) {
+  try { job.reader.releaseLock(); return true; }
+  catch (e) { state.log.push('cleanup', 'release ' + job.url + ': ' + e); return false; }
+}
+
+// The deadline ends only the application wait. Keep observing the original
+// cancel AND any interrupted read. Neither abort nor a closed reader proves
+// successful cancellation. A failed unlock permanently withholds this lease.
+async function cancelBody(job, response, label) {
+  let timer, cancelled;
+  try {
+    const target = job.reader || response.body;
+    // GET: only explicit bodyless HTTP responses. A filtered or unavailable
+    // stream is not evidence of completion.
+    if (target === null && [204,205,304].includes(response.status)) {
+      job.retire?.();
+      return;
+    }
+    cancelled = target.cancel(label);
+    if (typeof cancelled?.then !== 'function') throw new Error('cancel unconfirmed');
+  } catch (e) { cancelled = Promise.reject(e); }
+  const unlocked = !job.reader || unlockReader(job);
+  const observed = Promise.all([cancelled,job.readSettled]).then(() => {
+    if (unlocked) job.retire?.();
+  }, e => state.log.push('cleanup', 'cancel ' + label + ': ' + e));
+  try {
+    await Promise.race([observed, new Promise(resolve => {
+      timer = setTimeout(() => {
+        resolve();
+        state.log.push('cleanup', 'cancel ' + label + ': deadline');
+      }, 250);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+async function fetchOwned(job, options, lane) {
+  const retire = job.retire = capacity(lane,true);
+  if (!retire) throw new Error(state.crawl.admission);
+  if (lane === 'css') state.crawl.cssSubmitted++;
+  else state.crawl.submitted++;
+  let work;
+  try { work = fetch(job.url, options); }
+  catch (e) { retire(); throw e; }
+  // Observe rejection even after withdrawal; a late response still owns a body.
+  const observed = Promise.resolve(work).catch(e => { retire(); throw e; });
+  return job.response = await interruptible(observed, options.signal,
+    late => cancelBody(job, late, 'late ' + job.url));
+}
+
+async function releaseBody(job) {
+  if (job.complete) return;
+  const pending = job.response && cancelBody(job, job.response, job.url);
+  requestAbort(job.controller);
+  await pending;
+}
+
+// Only EOF + decoder flush commits text. Exact limits require an EOF probe.
+// No full-buffer fallback: Content-Length does not bound expanded bytes.
+async function readResponseTextLimited(job, maxChars, maxBytes, css=false) {
+  const res = job.response, signal = job.controller.signal;
+  if (!canStreamResponse(res)) return {kind:'failed', reason:'no-stream'};
+  let text = '', bytes = 0;
+  try {
+    const reader = job.reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    for (;;) {
+      if (signal.aborted) return {kind:'aborted'};
+      const read = Promise.resolve(reader.read());
+      job.readSettled = read.then(() => {}, () => {});
+      const {done,value} = await interruptible(read, signal);
+      if (signal.aborted) return {kind:'aborted'};
+      if (done) {
+        const tail = decoder.decode();
+        if (text.length + tail.length > maxChars) return {kind:'capped', reason:'chars'};
+        job.complete = true;
+        if (unlockReader(job)) job.retire?.(); // before HTML can subscribe to CSS
+        return {kind:'complete', text:text + tail};
+      }
+      const n = value.byteLength;
+      // Charge synchronously across CSS readers, before admitting a chunk.
+      // A delivered overflow chunk is not decoded or retained.
+      if (bytes + n > maxBytes || (css && state.crawl.responsiveCssBytes + n > RESPONSIVE_CSS_TOTAL)) {
+        perfCount('crawl.byteCap');
+        return {kind:'capped', reason:'bytes'};
+      }
+      bytes += n;
+      if (css) state.crawl.responsiveCssBytes += n;
+      const piece = decoder.decode(value, {stream:true});
+      if (text.length + piece.length > maxChars) return {kind:'capped', reason:'chars'};
+      text += piece;
+    }
   } catch (e) {
-    try { await reader.cancel(); } catch (e2) {}
-  } finally {
-    try { reader.releaseLock(); } catch (e) {}
+    return {kind:signal.aborted ? 'aborted' : 'failed', reason:String(e)};
   }
-  if (cappedByBytes) {
-    perfCount('crawl.byteCap');
-    if (state.log && state.log.push) {
-      state.log.push('crawl', 'stream byte cap bytes=' + totalBytes + ' limit=' + byteLimit);
-    }
-  }
-  return text.slice(0, limit);
+}
+
+function logIncomplete(job, result) {
+  state.log.push('crawl', 'skip ' + result.kind + ' ' + (result.reason || '') + ' ' + job.url);
 }
 
 // Detached documents have no computed CSS. Apply only explicit complementary
@@ -3990,51 +4232,92 @@ function readResponsiveRules(rules,out,media) {
   }
 }
 function parseResponsiveCss(text) {
-  if(!text || text.length>=RESPONSIVE_CSS_BYTES || typeof CSSStyleSheet!=='function')return [];
+  if(!text || text.length>RESPONSIVE_CSS_BYTES || typeof CSSStyleSheet!=='function')return [];
   try{
     const sheet=new CSSStyleSheet();
     sheet.replaceSync(text);
     const out=[];readResponsiveRules(sheet.cssRules,out,[]);return out;
   }catch(e){return [];}
 }
-async function responsiveRulesForUrl(url,signal) {
-  const map=state.crawl.responsiveCss;
-  if(map.has(url))return map.get(url);
-  if(map.size>=RESPONSIVE_CSS_MAX)return [];
-  const work=(async()=>{
-    // Prefer an already-loaded stylesheet; otherwise use one bounded,
-    // same-origin CSS read. Cache results including failures for this run.
-    for(const sheet of document.styleSheets){
-      if(sheet.href!==url || sheet.disabled)continue;
-      try{const out=[];readResponsiveRules(sheet.cssRules,out,[]);return out;}catch(e){}
+async function loadCss(job) {
+  const {url,controller} = job, signal = controller.signal;
+  // Page deadlines withdraw individual subscribers. Allow a later joiner
+  // its own remaining page time, with an independent run-job backstop.
+  let timer;
+  try {
+    timer = setTimeout(() => requestAbort(controller), 2 * state.cfg.crawlTimeoutMs);
+    for (const sheet of document.styleSheets) {
+      if (sheet.href !== url || sheet.disabled) continue;
+      try {
+        const out = [];
+        readResponsiveRules(sheet.cssRules, out, []);
+        return out;
+      } catch (e) {}
     }
-    try{
-      if(state.crawl.responsiveCssBytes>=RESPONSIVE_CSS_TOTAL)return [];
-      const res=await fetch(url,{signal,credentials:'same-origin',redirect:'error'});
-      if(!res.ok || !isSameOriginUrl(res.url||url) || !/^text\/css(?:;|$)/i.test(res.headers.get('content-type')||''))return [];
-      const len=Number(res.headers.get('content-length')||0);
-      if(len>RESPONSIVE_CSS_BYTES || len>RESPONSIVE_CSS_TOTAL-state.crawl.responsiveCssBytes || !canStreamResponse(res)){
-        try{await res.body?.cancel();}catch(e){}
-        return [];
-      }
-      const reader=res.body.getReader(),decoder=new TextDecoder();
-      let text='',bytes=0;
-      try{
-        for(;;){
-          const {done,value}=await reader.read();if(done)break;
-          bytes+=value.byteLength;
-          state.crawl.responsiveCssBytes+=value.byteLength;
-          if(bytes>=RESPONSIVE_CSS_BYTES || state.crawl.responsiveCssBytes>=RESPONSIVE_CSS_TOTAL){await reader.cancel();return [];}
-          text+=decoder.decode(value,{stream:true});
-        }
-        text+=decoder.decode();
-      }finally{try{reader.releaseLock();}catch(e){}}
-      if(signal && signal.aborted)return [];
-      return parseResponsiveCss(text);
-    }catch(e){return [];}
-  })();
-  map.set(url,work);
-  return work;
+    if (state.crawl.responsiveCssBytes >= RESPONSIVE_CSS_TOTAL) return [];
+    const res = await fetchOwned(job, {signal, credentials:'same-origin', redirect:'error'}, 'css');
+    if (signal.aborted || !isRunCurrent()) return null;
+    if (!res.ok) { logIncomplete(job,{kind:'http',reason:res.status}); return null; }
+    const len = Number(res.headers.get('content-length') || 0);
+    if (new URL(res.url || url).origin !== location.origin || res.status === 206 ||
+        !/^text\/css(?:;|$)/i.test(res.headers.get('content-type') || '') ||
+        len > RESPONSIVE_CSS_BYTES || len > RESPONSIVE_CSS_TOTAL - state.crawl.responsiveCssBytes) {
+      logIncomplete(job,{kind:'css-ineligible'});
+      return [];
+    }
+    const result = await readResponseTextLimited(job, RESPONSIVE_CSS_BYTES, RESPONSIVE_CSS_BYTES, true);
+    if (result.kind !== 'complete') {
+      logIncomplete(job,result);
+      return result.kind === 'capped' ? [] : null;
+    }
+    if (signal.aborted || !isRunCurrent()) return null;
+    return parseResponsiveCss(result.text);
+  } catch (e) {
+    logIncomplete(job,{kind:signal.aborted?'aborted':'failed', reason:String(e)});
+    return null;
+  } finally {
+    try { await releaseBody(job); }
+    finally {
+      clearTimeout(timer);
+      state.abort.controllers.delete(controller);
+      // A cached stylesheet must not pin the response or a locked reader.
+      job.reader = job.response = null;
+    }
+  }
+}
+
+async function responsiveRulesForUrl(url, signal) {
+  const c = state.crawl, map = c.responsiveCss;
+  if (signal.aborted || !isRunCurrent()) return [];
+  let job = map.get(url);
+  if (!job) {
+    // Retries spend the same run budget as first attempts. Cache only
+    // settled rules or definite ineligibility, never a transient failure.
+    if (c.cssAttempts >= RESPONSIVE_CSS_MAX) return [];
+    job = {url, controller:makeController(), users:0, settled:false};
+    map.set(url,job);
+    c.cssAttempts++;
+    c.cssPending++;
+    job.work = loadCss(job).then(rules => {
+      if (rules === null && map.get(url) === job) map.delete(url);
+      return rules || [];
+    }).finally(() => {
+      job.settled = true;
+      job.controller = null;
+      c.cssPending--;
+      if (!c.inFlight && c.started && !c.done) pumpCrawl();
+      else maybeFinalize();
+    });
+  }
+  job.users++;
+  try { return await interruptible(job.work,signal); }
+  catch (e) { return []; }
+  finally {
+    if (!--job.users && !job.settled) {
+      if (map.get(url) === job) map.delete(url);
+      requestAbort(job.controller);
+    }
+  }
 }
 function responsiveHiddenSide(pair,rules,cache=new Map()) {
   const side=name=>{
@@ -4058,8 +4341,15 @@ async function getDetachedResponsiveHidden(doc,page,signal) {
   const pairs=responsiveSiblingPairs(doc,getMediaDocumentBase(doc,page));
   if(!pairs.length)return null;
   const rules=[];
+  // Do not combine pre-await stylesheet selection with a changed media gate.
+  const gates = new Map();
+  function accepts(q) {
+    if (!q) return true;
+    if (!gates.has(q)) gates.set(q, matchMedia(q).matches);
+    return gates.get(q);
+  }
   for(const style of Array.from(doc.querySelectorAll('style')).slice(0,8)){
-    if(style.media && !matchMedia(style.media).matches)continue;
+    if(!accepts(style.media))continue;
     rules.push(...parseResponsiveCss(style.textContent));
   }
   const base=getMediaDocumentBase(doc,page);
@@ -4067,7 +4357,7 @@ async function getDetachedResponsiveHidden(doc,page,signal) {
   // font or third-party files; no new crawl pages or unbounded CSS discovery.
   const urls=[];
   for(const link of doc.querySelectorAll('link[rel~="stylesheet"][href]')){
-    if(link.hasAttribute('disabled') || (link.media && !matchMedia(link.media).matches))continue;
+    if(link.hasAttribute('disabled') || !accepts(link.media))continue;
     const url=resolveMediaReference(link.getAttribute('href'),base);
     if(!url || !isSameOriginUrl(url))continue;
     try{
@@ -4081,6 +4371,8 @@ async function getDetachedResponsiveHidden(doc,page,signal) {
   for(const url of urls.slice(0,4)){
     if(signal && signal.aborted)return null;
     rules.push(...await responsiveRulesForUrl(url,signal));
+    if (signal.aborted || !isRunCurrent()) return null;
+    for (const [q,matched] of gates) if (matched !== matchMedia(q).matches) return null;
     sideCache.clear(); // rules/viewport may change across the await
     if(pairs.every(p=>responsiveHiddenSide(p,rules,sideCache)))break;
   }
@@ -4123,26 +4415,30 @@ function qualifyImageViewer(doc,page,kind) {
 }
 
 async function crawlFetch(url) {
-  if (state.abort.aborted || state.crawl.stop) return;
+  if (!isRunCurrent()) return;
   if (state.cfg.crawlPreferSameOriginOnly && !isSameOriginUrl(url)) return;
-  const controller = makeController();
-  const crawlStopped = function() {
-    return state.abort.aborted || state.crawl.stop || !!(controller.signal && controller.signal.aborted);
-  };
+  // Controller creation precedes the first await and slot publication. Close
+  // admission synchronously on failure: a rejected promise alone would let
+  // the pump reserve the remaining queue and announce success first.
+  let controller;
+  try { controller = makeController(); }
+  catch (e) { disposeRun('controller', e); return; }
+  const job = {url,controller};
+  const crawlStopped = () => controller.signal.aborted || !isRunCurrent();
   const token = ++state.crawl.token;
-  const timer = setTimeout(function() {
-    try { controller.abort(); } catch (e) {}
-  }, state.cfg.crawlTimeoutMs);
-  state.crawl.inFlight += 1;
-  const crawlRequestStartedAt = perfStart('crawl.request');
-  perfGauge('crawl.inFlight', state.crawl.inFlight);
-  updateProgress('net', token);
+  let timer, crawlRequestStartedAt;
+  state.crawl.inFlight++;
   try {
-    const res = await fetch(url, { signal: controller.signal, credentials: 'same-origin' });
+    timer = setTimeout(() => requestAbort(controller), state.cfg.crawlTimeoutMs);
+    crawlRequestStartedAt = perfStart('crawl.request');
+    perfGauge('crawl.inFlight', state.crawl.inFlight);
+    updateProgress('net', token);
     if (crawlStopped()) return;
-    if (!res.ok) return;
+    const res = await fetchOwned(job, {signal:controller.signal, credentials:'same-origin'}, 'html');
+    if (crawlStopped()) return;
+    if (!res.ok) { logIncomplete(job,{kind:'http',reason:res.status}); return; }
     const responseUrl = res.url || url;
-    if (state.cfg.crawlPreferSameOriginOnly ? !isSameOriginUrl(responseUrl) : !sameSite(responseUrl)) {
+    if (state.cfg.crawlPreferSameOriginOnly ? new URL(responseUrl).origin !== location.origin : !sameSite(responseUrl)) {
       state.log.push('crawl', 'skip redirected out of scope ' + url);
       return;
     }
@@ -4163,25 +4459,22 @@ async function crawlFetch(url) {
       : '';
     const route=state.crawl.contentRoutes.get(normalizeCrawlUrl(url))||'page';
     if (route!=='page' && /^image\/(?:jpeg|png|gif|webp|avif|bmp)(?:;|$)/i.test(contentType)) {
-      try{await res.body?.cancel();}catch(e){}
       if(!crawlStopped())addItems([makeItem('img',responseUrl,{scope:'body',source:'crawl',directImageLink:true},url)]);
       return;
     }
+    // Direct image metadata above does not depend on document completeness.
+    if (res.status === 206) { logIncomplete(job,{kind:'http',reason:206}); return; }
     if (!isHtmlLikeContentType(contentType)) {
       state.log.push('crawl', 'skip non-html ' + url + ' ct=' + (contentType || 'none'));
       return;
     }
-    const contentLengthText = (res.headers && typeof res.headers.get === 'function') ? (res.headers.get('content-length') || '') : '';
-    const contentLength = parseInt(contentLengthText || '0', 10) || 0;
-    const maxBytes = state.cfg.crawlMaxHtmlBytes || 0;
-    const streamable = canStreamResponse(res);
-    if (maxBytes && contentLength > maxBytes && !streamable) {
-      state.log.push('crawl', 'skip huge html ' + url + ' bytes=' + contentLength);
-      return;
-    }
-    const html = await readResponseTextLimited(res, state.cfg.maxHtmlChars, maxBytes);
+    const result = await readResponseTextLimited(job, state.cfg.maxHtmlChars || 300000,
+      state.cfg.crawlMaxHtmlBytes || 900000);
+    // A truncated article cannot establish final base, visibility or scope.
+    // Do not let DOMParser synthesize closing tags and promote it to a viewer.
+    if (result.kind !== 'complete') { logIncomplete(job,result); return; }
     if (crawlStopped()) return;
-    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const doc = new DOMParser().parseFromString(result.text, 'text/html');
     const viewerRoot=route==='page'?null:qualifyImageViewer(doc,responseUrl,route);
     if(route!=='page' && !viewerRoot){state.log.push('crawl','skip non-viewer '+url);return;}
     if(route!=='page' && state.crawl.contentRoutes.get(normalizeCrawlUrl(responseUrl))!=='page'){
@@ -4217,11 +4510,14 @@ async function crawlFetch(url) {
   } catch (e) {
     if (controller.signal && controller.signal.aborted) perfCount('crawl.request.abort');
     else perfCount('crawl.request.error');
-    state.log.push('crawl', 'fetch error ' + url);
+    state.log.push('crawl', (controller.signal.aborted ? 'aborted ' : 'fetch error ') + url + ': ' + e);
   } finally {
-    clearTimeout(timer);
-    state.abort.controllers.delete(controller);
-    state.crawl.inFlight -= 1;
+    try { await releaseBody(job); }
+    finally {
+      clearTimeout(timer);
+      state.abort.controllers.delete(controller);
+      state.crawl.inFlight--;
+    }
     perfGauge('crawl.inFlight', state.crawl.inFlight);
     perfGauge('crawl.queue', crawlQueueLength());
     perfEnd('crawl.request', crawlRequestStartedAt);
@@ -4245,7 +4541,7 @@ function extractUrlsFromText(html, baseUrl) {
 }
 
 async function startCrawl() {
-  if (state.crawl.started) return;
+  if (!isRunCurrent() || state.crawl.started) return;
   state.crawl.started = true;
   perfCount('crawl.start');
   state.crawl.queue = [];
@@ -4296,21 +4592,32 @@ async function startCrawl() {
   state.crawl.timer = setTimeout(function() { state.crawl.timer = 0; pumpCrawl(); }, 0);
 }
 
-async function pumpCrawl() {
-  if (state.abort.aborted || state.crawl.stop) {
-    state.crawl.done = true;
+function pumpCrawl() {
+  try { pumpStep(); } catch (e) { disposeRun('pump', e); }
+}
+function pumpStep() {
+  if (!isRunCurrent()) {
     maybeFinalize();
     return;
   }
-  while (state.crawl.inFlight < state.cfg.crawlConcurrent && crawlQueueLength()) {
+  let blocked = false;
+  while (!state.crawl.stop && state.crawl.inFlight < state.cfg.crawlConcurrent && crawlQueueLength()) {
     if (state.crawl.visited.size >= state.crawl.limit) break;
+    // Let an active application job repump. Never wait on detached debt.
+    if (!capacity('html',false,!state.crawl.inFlight)) { blocked = true; break; }
     const url = popCrawlQueue();
     if (!url) continue;
     if (state.crawl.visited.has(url)) continue;
+    // Unique reservation consumes plan capacity even on failure. This limit
+    // is the current plan (including pager expansion), not an absolute cap.
     state.crawl.visited.add(url);
-    crawlFetch(url).then(pumpCrawl);
+    crawlFetch(url).then(pumpCrawl, e => {
+      disposeRun('request', e);
+      maybeFinalize();
+    });
   }
-  if (!state.crawl.boostedAuto && state.crawl.visited.size >= state.cfg.crawlBaseLimit) {
+  if (state.crawl.stop) return;
+  if (!blocked && !state.crawl.boostedAuto && state.crawl.visited.size >= state.cfg.crawlBaseLimit) {
     const mediaCount = countMediaCandidates();
     if (mediaCount < state.cfg.htmlMinItems) {
       const nextLimit = Math.min(state.cfg.crawlBaseLimit + state.cfg.crawlBoost, state.cfg.crawlBoostLimit || state.cfg.crawlBaseLimit);
@@ -4322,17 +4629,17 @@ async function pumpCrawl() {
       }
     }
   }
-  if (state.crawl.inFlight === 0 && (crawlQueueLength() === 0 || state.crawl.visited.size >= state.crawl.limit)) {
+  if (state.crawl.inFlight === 0 && !state.crawl.cssPending && (blocked || crawlQueueLength() === 0 || state.crawl.visited.size >= state.crawl.limit)) {
     state.crawl.done = true;
     if (state.ui.stopBtn) state.ui.stopBtn.classList.remove('danger');
     updateProgress('idle', 'done');
-    state.log.push('crawl', 'done visited=' + state.crawl.visited.size + ' inFlight=' + state.crawl.inFlight + ' limit=' + state.crawl.limit + ' errors=' + state.items.errorCount);
+    state.log.push('crawl', 'done reserved=' + state.crawl.visited.size + ' submitted=' + state.crawl.submitted + ' cssSubmitted=' + state.crawl.cssSubmitted + ' inFlight=' + state.crawl.inFlight + ' limit=' + state.crawl.limit + ' errors=' + state.items.errorCount);
     maybeFinalize();
   }
 }
 
 function boostCrawl(reason) {
-  if (state.crawl.allowUserBoost) return;
+  if (!isRunCurrent() || state.crawl.allowUserBoost) return;
   state.crawl.allowUserBoost = true;
   state.crawl.limit = Math.max(state.crawl.limit, state.cfg.crawlBaseLimit + state.cfg.crawlBoost);
   state.log.push('boost', reason || 'user');
@@ -4851,23 +5158,11 @@ function createShell() {
 
   bindUiTap(closeBtn, function(ev) {
     ev.preventDefault();
-    cleanupUi();
-    finalize('ok', { reason: 'closed' });
+    disposeRun('closed');
   });
   bindUiTap(stopBtn, function(ev) {
     ev.preventDefault();
     abortAll('user');
-    state.crawl.stop = true;
-    state.crawl.queue.length = 0;
-    state.crawl.queueHead = 0;
-    state.crawl.queueDedup.clear();
-    state.crawl.queuePriority.clear();
-    if (state.crawl.timer) {
-      clearTimeout(state.crawl.timer);
-      state.crawl.timer = 0;
-    }
-    state.log.push('crawl', 'stopped visited=' + state.crawl.visited.size + ' inFlight=' + state.crawl.inFlight + ' limit=' + state.crawl.limit + ' errors=' + state.items.errorCount);
-    updateProgress('idle', 'stopped');
   });
   bindUiTap(logBtn, function(ev) {
     ev.preventDefault();
@@ -5030,6 +5325,7 @@ function isUiVisible(state) {
 }
 
 function restoreUiState() {
+  if (!checkShell()) return;
   if (!state.ui.root || !state.ui.root.isConnected) return;
   if (state.ui.locked) {
     try { if (document.documentElement) { document.documentElement.style.overflow = 'hidden'; document.documentElement.dataset.fmpLocked = '1'; } } catch (e) {}
@@ -5449,7 +5745,7 @@ function visualRenditionMatch(a,b) {
 function refreshVisualGroup(group,ranks) {
   const eligible=group.filter(e=>visualEligible(e.item));
   const earliest=eligible.reduce((v,e)=>!v || compareMediaOrder(displayOrder(e.item),displayOrder(v.item),ranks)<0?e:v,null);
-  const winner=eligible.reduce((v,e)=>!v || e.w*e.h>v.w*v.h || (e.w*e.h===v.w*v.h && compareMediaOrder(e.item,v.item,ranks)<0)?e:v,null);
+  const winner=eligible.reduce((v,e)=>!v || e.w*e.h>v.w*v.h || (e.w*e.h===v.w*v.h && compareMediaOrder(displayOrder(e.item),displayOrder(v.item),ranks)<0)?e:v,null);
   for(const e of group){
     const it=e.item,duplicate=!!(winner && e!==winner && eligible.includes(e));
     const order=winner===e && earliest && earliest!==e?earliest.item:null;
@@ -5781,7 +6077,7 @@ function initThumbLoader() {
     const bottom = rect.bottom + margin;
     for (const card of grid.querySelectorAll('.card')) {
       const item = state.items.byId.get(card.dataset.id);
-      if (!item || item.__failed || item.__thumbLoaded || item.__thumbLoading ||
+      if (!item || item.__failed || (item.__thumbLoaded && !item.__listUpgradePreview) || item.__thumbLoading ||
           (item.kind !== 'img' && !item.__thumbPreview)) continue;
       const r = card.getBoundingClientRect();
       const inView=r.bottom>rect.top && r.top<rect.bottom;
@@ -6059,7 +6355,7 @@ function thumbSchedulePump() {
 
 function thumbEnqueue(item, priority) {
   if (state.ui.disposed || !item) return;
-  if (item.__failed || item.__thumbLoaded || item.__thumbLoading || isSourceSuppressed(item) || item.__hashDup) return;
+  if (item.__failed || (item.__thumbLoaded && !item.__listUpgradePreview) || item.__thumbLoading || isSourceSuppressed(item) || item.__hashDup) return;
   const canLoad = (item.kind === 'img') || !!item.__thumbPreview;
   if (!canLoad) return;
   if (!item.card) return;
@@ -6111,7 +6407,7 @@ function thumbPump() {
       if (!item) continue;
       state.thumb.queued.delete(item.id);
       item.__thumbQueuedPri = 0;
-      if (item.__failed || item.__thumbLoaded || item.__thumbLoading) continue;
+      if (item.__failed || (item.__thumbLoaded && !item.__listUpgradePreview) || item.__thumbLoading) continue;
       startThumbLoad(item);
     }
     return;
@@ -6131,7 +6427,7 @@ function thumbPump() {
     for (let i = 0; i < probeLimit && state.thumb.inFlight < max && thumbPriorityQueueLength(); i += 1) {
       const item = popPriorityThumbQueue();
       if (!item) continue;
-      if (item.__failed || item.__thumbLoaded || item.__thumbLoading) {
+      if (item.__failed || (item.__thumbLoaded && !item.__listUpgradePreview) || item.__thumbLoading) {
         state.thumb.queued.delete(item.id);
         item.__thumbQueuedPri = 0;
         continue;
@@ -6169,7 +6465,7 @@ function thumbPump() {
   for (let i = 0; i < probeLimit && state.thumb.inFlight < max && thumbQueueLength(); i++) {
     const item = popThumbQueue();
     if (!item) continue;
-    if (item.__failed || item.__thumbLoaded || item.__thumbLoading) {
+    if (item.__failed || (item.__thumbLoaded && !item.__listUpgradePreview) || item.__thumbLoading) {
       state.thumb.queued.delete(item.id);
       item.__thumbQueuedPri = 0;
       continue;
@@ -6255,7 +6551,7 @@ function getThumbCandidateUrls(item, src) {
 }
 
 function startThumbLoad(item) {
-  if (!item || !item.card || isSourceSuppressed(item) || item.__hashDup) return;
+  if (!item || !item.card || item.__thumbLoading || state.ui.disposed || isSourceSuppressed(item) || item.__hashDup) return;
   const card = item.card;
   let img = item.__thumbImg;
   if (!img || !img.isConnected) {
@@ -6264,10 +6560,21 @@ function startThumbLoad(item) {
   }
   if (!img) return;
   const previewOnly = item.kind !== 'img';
-  const src = img.dataset && img.dataset.src ? img.dataset.src : getListThumbUrl(item);
+  const upgradePreview=item.__listUpgradePreview;
+  const src = upgradePreview ? getDisplayUrl(item) : (img.dataset && img.dataset.src ? img.dataset.src : getListThumbUrl(item));
+  if(upgradePreview && (getHideReasonCode(item) || isExcludedLiveImage(src) || isExcludedLiveImage(upgradePreview) ||
+      !img.complete || !img.naturalWidth || !isSameLoadedSrc(img.currentSrc||img.src,upgradePreview))){
+    item.__listUpgradePreview='';
+    return;
+  }
   if (!src) return;
   const candidateUrls = getThumbCandidateUrls(item, src);
   if (!candidateUrls.length) return;
+  let challenge=null;
+  if(upgradePreview){
+    try{challenge=document.createElement('img');}
+    catch(e){item.__upgradeFailedFor=src;item.__listUpgradePreview='';return;}
+  }
   const requestAtStart = item.requestUrl;
   const token = (item.__thumbToken = (item.__thumbToken || 0) + 1);
   const ctx = { token: token, aborted: false, abort: null };
@@ -6289,14 +6596,12 @@ function startThumbLoad(item) {
     return visible ? 300 : 180;
   };
   const shownSrc = (img.currentSrc || img.src || '');
-  const upgradePreview=item.__listUpgradePreview;
-  const upgrade=!!(upgradePreview && !isExcludedLiveImage(upgradePreview) && img.complete && img.naturalWidth &&
-    isSameLoadedSrc(shownSrc,upgradePreview));
+  const upgrade=!!upgradePreview;
   const previewNode=upgrade?img:null;
   if(previewNode){
     // Keep the already painted node until the replacement is decoded.
     // At most one extra node for each existing in-flight queue slot.
-    img=document.createElement('img');
+    img=ctx.challenge=challenge;
     img.style.cssText=previewNode.style.cssText;
     img.style.position='absolute';
     img.style.left='0';
@@ -6305,22 +6610,28 @@ function startThumbLoad(item) {
     img.decoding='async';
     img.alt='';
     img.dataset.src=src;
-    previewNode.parentNode.insertBefore(img,previewNode.nextSibling);
-    item.__thumbImg=img;
+    // Detached until commit: the painted node remains the card owner.
   }
   const finishUpgrade=function(success){
     if(!previewNode)return;
+    item.__listUpgradePreview='';
     if(success){
+      try{previewNode.parentNode.insertBefore(img,previewNode.nextSibling);}
+      catch(e){return false;}
+      item.__thumbImg=img;
+      item.__renderUrl=src;
+      item.__listPreviewUrl='';
       img.style.position=previewNode.style.position;
       img.style.left=previewNode.style.left;
       img.style.top=previewNode.style.top;
       img.style.opacity='1';
       previewNode.remove();
+      return true;
     }else{
       img.onload=null;img.onerror=null;
-      img.src=BLANK_GIF;
+      try{img.removeAttribute('src');}catch(e){}
       img.remove();
-      if(item.__thumbImg===img)item.__thumbImg=previewNode;
+      item.__thumbRetry=0;
     }
   };
   try{if('fetchPriority' in img)img.fetchPriority=upgrade?'low':(item.__thumbInView?'high':'auto');}catch(e){}
@@ -6335,6 +6646,13 @@ function startThumbLoad(item) {
 
   let retries = item.__thumbRetry || 0;
   let candidateIndex = 0;
+  let generation = 0;
+  function cancelAttempt(){
+    generation++;
+    if(timer)clearTimeout(timer);
+    if(ctx.cancelDecode)ctx.cancelDecode();
+    img.onload=img.onerror=null;
+  }
   let done = false;
   let timer = 0;
 
@@ -6346,6 +6664,7 @@ function startThumbLoad(item) {
     if (done) return;
     const current = isCurrent();
     done = true;
+    cancelAttempt();
     clearOverlayShowTimer(item);
     if (timer) clearTimeout(timer);
     if (current || !item.__thumbCtx) {
@@ -6401,6 +6720,13 @@ function startThumbLoad(item) {
       finish();
       return;
     }
+    if(upgrade){
+      item.__upgradeFailedFor=src;
+      perfCount('thumb.upgrade.error');
+      finishUpgrade(false);
+      finish();
+      return;
+    }
     if (previewOnly) {
       clearOverlayShowTimer(item);
       item.__thumbLoaded = true;
@@ -6424,8 +6750,6 @@ function startThumbLoad(item) {
       candidateUrls.push(lateOriginal);
       if(scheduleNextCandidate())return;
     }
-    finishUpgrade(false);
-    item.__listUpgradePreview='';
     if (item.imgurFallbackUrls && item.requestUrl === requestAtStart) {
       const extra = item.imgurFallbackUrls.filter(u => !candidateUrls.includes(u) && !isExcludedLiveImage(u));
       if (extra.length) {
@@ -6446,6 +6770,7 @@ function startThumbLoad(item) {
       if (card.parentNode) card.parentNode.removeChild(card);
     } catch (e) {}
     item.card = null;
+    syncOpenLightboxOrder();
     applyErrorVis();
     releaseSourceEl(item, 'thumb-error');
     finish();
@@ -6463,8 +6788,10 @@ function startThumbLoad(item) {
     item.__thumbRetry = retries;
     img.onload = null;
     img.onerror = null;
-    setTimeout(function() {
-      if (done) return;
+    cancelAttempt();
+    const waiting=generation;
+    timer=setTimeout(function() {
+      if (done || waiting!==generation) return;
       attempt();
     }, state.cfg.thumbRetryDelayMs || 0);
   };
@@ -6479,8 +6806,10 @@ function startThumbLoad(item) {
     img.onload = null;
     img.onerror = null;
     if (img.dataset) img.dataset.src = candidateUrls[candidateIndex];
-    setTimeout(function() {
-      if (done) return;
+    cancelAttempt();
+    const waiting=generation;
+    timer=setTimeout(function() {
+      if (done || waiting!==generation) return;
       attempt();
     }, state.cfg.thumbRetryDelayMs || 0);
     return true;
@@ -6496,11 +6825,14 @@ function startThumbLoad(item) {
     item.__thumbStartedAt = Date.now();
     perfCount('thumb.attempt');
     const baseSrc = candidateUrls[candidateIndex] || src;
+    const seq=++generation;
+    if(!previewOnly && (isSourceSuppressed(item) || isExcludedLiveImage(baseSrc) ||
+        (upgrade && (!isRunCurrent() || getHideReasonCode(item) || item.requestUrl!==requestAtStart || getDisplayUrl(item)!==src))))return ctx.abort('invalidated');
     const targetSrc = retries > 0 ? addRetryBuster(baseSrc, retries) : baseSrc;
     if (img.dataset) img.dataset.src = baseSrc;
     if(!upgrade)scheduleOverlayShow(item, card, getOverlayDelay());
     img.onload = function() {
-      if (done) return;
+      if (done || seq!==generation) return;
       if (!item.__thumbCtx || item.__thumbCtx.token !== token) {
         finish();
         return;
@@ -6509,12 +6841,21 @@ function startThumbLoad(item) {
       if (previewOnly && /https:\/\/i\.ytimg\.com\/vi\/[^/]+\/(?:maxresdefault|sddefault|hqdefault|mqdefault)\.jpg/i.test(baseSrc) &&
           img.naturalWidth <= 120 && img.naturalHeight <= 90 && scheduleNextCandidate()) return;
       const show = function() {
-        if (done) return;
+        if (done || seq!==generation) return;
         if (!item.__thumbCtx || item.__thumbCtx.token !== token) {
           finish();
           return;
         }
         clearOverlayShowTimer(item);
+        if(upgrade){
+          if(!isRunCurrent() || state.items.byId.get(item.id)!==item || item.card!==card ||
+             item.__thumbImg!==previewNode || !previewNode.isConnected || !previewNode.parentNode ||
+             item.requestUrl!==requestAtStart || getDisplayUrl(item)!==src || getHideReasonCode(item) ||
+             isExcludedLiveImage(baseSrc) || isExcludedLiveImage(src))return ctx.abort('invalidated');
+          // A re-fetched fallback is not a promotion. Never downgrade the open URL.
+          if(baseSrc!==src)return failFinal();
+          if(!finishUpgrade(true))return failFinal();
+        }
         const sameRequest=item.requestUrl===requestAtStart;
         const retainedPreview=!!item.__listPreviewUrl && isSameLoadedSrc(baseSrc,item.__listPreviewUrl);
         const currentOriginal=isSameLoadedSrc(baseSrc,getDisplayUrl(item));
@@ -6528,7 +6869,7 @@ function startThumbLoad(item) {
             item.width = img.naturalWidth || 0;
             item.height = img.naturalHeight || 0;
           }
-          if(item.__listUpgradePreview || (currentOriginal && !sameRequest)){
+          if(upgrade || (currentOriginal && !sameRequest)){
             item.width=img.naturalWidth||0;
             item.height=img.naturalHeight||0;
             forgetVisualFingerprint(item);
@@ -6536,7 +6877,6 @@ function startThumbLoad(item) {
           applyThumbMetrics(item, img, card);
           registerVisualFingerprint(item,img);
         }
-        finishUpgrade(true);
         revealThumb(card, img);
         item.__listUpgradePreview='';
         perfCount('thumb.reveal');
@@ -6545,7 +6885,7 @@ function startThumbLoad(item) {
         finalizeSuccess();
       };
       const settleAfterReady = function() {
-        if (done) return;
+        if (done || seq!==generation) return;
         if (!item.__thumbCtx || item.__thumbCtx.token !== token) {
           finish();
           return;
@@ -6572,13 +6912,13 @@ function startThumbLoad(item) {
           settleAfterReady();
         });
       } else {
-        decodeWithTimeout(img, state.cfg.decodeTimeoutMsThumb || 0).then(function() {
+        decodeWithTimeout(img, state.cfg.decodeTimeoutMsThumb || 0,ctx).then(function() {
           settleAfterReady();
         });
       }
     };
     img.onerror = function() {
-      if (done) return;
+      if (done || seq!==generation) return;
       if (!item.__thumbCtx || item.__thumbCtx.token !== token) {
         finish();
         return;
@@ -6593,7 +6933,7 @@ function startThumbLoad(item) {
       }
     };
     timer = setTimeout(function() {
-      if (done) return;
+      if (done || seq!==generation) return;
       if (!item.__thumbCtx || item.__thumbCtx.token !== token) {
         finish();
         return;
@@ -6606,7 +6946,7 @@ function startThumbLoad(item) {
         failFinal();
       }
     }, state.cfg.thumbTimeoutMs || 0);
-    try { img.src = targetSrc; } catch (e) { img.src = targetSrc; }
+    try { img.src = targetSrc; } catch (e) { img.onerror(); }
   };
 
   attempt();
@@ -7561,7 +7901,8 @@ function visibleGridItems() {
   const list = [];
   for (const card of state.ui.grid.querySelectorAll('.card')) {
     if (card.classList.contains('is-hidden') || card.classList.contains('is-error')) continue;
-    list.push(state.items.byId.get(card.dataset.id));
+    const item=state.items.byId.get(card.dataset.id);
+    if(item && !getHideReasonCode(item))list.push(item);
   }
   return list;
 }
@@ -7570,9 +7911,12 @@ function syncOpenLightboxOrder() {
   if (!state.lb.open || !state.lb.currentId) return;
   const list=visibleGridItems();
   const idx=list.findIndex(it=>it && it.id===state.lb.currentId);
-  if (idx<0) return;
+  if(idx<0){closeLightbox();return;}
+  const key=lightboxNeighborKey(list,idx,state.lb.__token);
+  const refresh=state.lb.__preloadKey && state.lb.__preloadKey!==key;
   state.lb.list=list;
   state.lb.index=idx;
+  if(refresh)preloadLightboxNeighbors(state.lb.__token);
   updateLightboxChrome();
 }
 
@@ -7602,7 +7946,10 @@ function openLightboxById(id) {
 }
 
 function moveLightbox(dir) {
-  if (!state.lb.list.length) return;
+  if(!state.lb.open)return;
+  syncMediaOrder();
+  syncOpenLightboxOrder();
+  if(!state.lb.open || !state.lb.list.length)return;
   let next = state.lb.index + dir;
   if (next < 0) next = state.lb.list.length - 1;
   if (next >= state.lb.list.length) next = 0;
@@ -7676,7 +8023,7 @@ function getLightboxNeighborIndex(dir) {
 }
 
 function getLightboxPreloadUrl(item) {
-  if (!item) return '';
+  if (!item || getHideReasonCode(item)) return '';
   if (item.kind !== 'img') return '';
   const url = getDisplayUrl(item) || item.openUrl || item.url || '';
   if (!url) return '';
@@ -7710,35 +8057,47 @@ function startLightboxImagePreload(item, dir, token) {
   return ctx;
 }
 
+function lightboxNeighborKey(list,index,token){
+  return JSON.stringify([token,...[-1,1].map(d=>{
+    const it=list[(index+d+list.length)%list.length];
+    return [it.id,getLightboxPreloadUrl(it)];
+  })]);
+}
+
 function preloadLightboxNeighbors(token) {
-  if (!state.lb) return;
+  if(!isLightboxTokenCurrent(token))return;
   const list = state.lb.list || [];
-  if (!list.length) return;
-  if (state.lb.index < 0) return;
-  const key = String(token || 0) + ':' + state.lb.index + ':' + list.length;
+  if (!list.length || state.lb.index<0 || getHideReasonCode(list[state.lb.index]))return;
+  const key=lightboxNeighborKey(list,state.lb.index,token);
   if (state.lb.__preloadKey === key) return;
 
-  cleanupLightboxPreloads('preload-refresh');
-  state.lb.__preloadKey = key;
-  state.lb.__preloadCtxs = [];
-
-  const seen = new Set();
-  [-1, 1].forEach(function(dir) {
-    const idx = getLightboxNeighborIndex(dir);
-    if (idx < 0) return;
-    const item = list[idx];
-    const url = getLightboxPreloadUrl(item);
-    if (!url) return;
-    if (seen.has(url)) return;
-    seen.add(url);
-    const ctx = startLightboxImagePreload(item, dir, token);
-    if (ctx) state.lb.__preloadCtxs.push(ctx);
+  const wanted=new Map();
+  for(const dir of [-1,1]){
+    const idx=getLightboxNeighborIndex(dir);
+    if(idx<0)continue;
+    const item=list[idx],url=getLightboxPreloadUrl(item);
+    if(url && !wanted.has(url))wanted.set(url,{dir,item});
+  }
+  const retained=[];
+  state.lb.__preloadCtxs=state.lb.__preloadCtxs.filter(ctx=>{
+    if(ctx.token!==token || !wanted.has(ctx.url))return true;
+    ctx.dir=wanted.get(ctx.url).dir;
+    wanted.delete(ctx.url);
+    retained.push(ctx);
+    return false;
   });
+  cleanupLightboxPreloads('preload-refresh');
+  state.lb.__preloadKey=key;
+  state.lb.__preloadCtxs=retained;
+  for(const {item,dir} of wanted.values()){
+    const ctx=startLightboxImagePreload(item,dir,token);
+    if(ctx)retained.push(ctx);
+  }
 }
 
 function renderLightboxItem() {
   const item = state.lb.list[state.lb.index];
-  if (!item) return;
+  if (!item || getHideReasonCode(item)) return;
   perfCount('lb.render');
   if (state.lb.overlay) {
     state.lb.overlay.dataset.kind = item.kind || '';
@@ -8075,6 +8434,7 @@ function renderLightboxItem() {
         }
         img.onload = null;
         img.onerror = null;
+        img.removeAttribute('src');
         hideLbOverlay();
         if (state.lb.__token === token) state.lb.__loading = false;
       }
@@ -8150,6 +8510,7 @@ function renderLightboxItem() {
       if (done) return;
       if (state.lb.__token !== token) return;
       if (ctx.aborted) return;
+      if(getHideReasonCode(item) || isExcludedLiveImage(src))return closeLightbox();
       if (timer) clearTimeout(timer);
       state.lb.__loading = true;
       scheduleOverlayShowLb(120);
@@ -8299,25 +8660,28 @@ function renderVideoPoster(video, item, token) {
 }
 
 function closeLightbox() {
-  if (!state.lb.overlay) return;
+  if (!state.lb.overlay && !state.lb.open) return;
   const fallbackInvoker = state.lb.invoker;
   resetLightboxZoom();
   resetLightboxLoad('close');
-  state.lb.overlay.classList.remove('open');
+  if(state.lb.overlay)state.lb.overlay.classList.remove('open');
   state.lb.open = false;
   state.lb.infoOpen = false;
   state.lb.__loading = false;
   state.lb.__ctx = null;
   updateLightboxChrome();
   if (state.wd) state.wd.lbKickCount = 0;
-  clearLightboxFrame();
+  if(state.lb.frame)clearLightboxFrame();
   if (state.thumb) {
     state.thumb.paused = false;
     thumbPump();
   }
-  const id = state.lb.currentId;
+  const id=state.lb.currentId;
+  state.lb.currentId=null;
+  state.lb.list=[];
+  state.lb.index=-1;
   let focusTarget = fallbackInvoker;
-  if (id && state.ui.grid) {
+  if (id && state.ui.grid && state.ui.grid.querySelector && !getHideReasonCode(state.items.byId.get(id))) {
     const card = state.ui.grid.querySelector('.card[data-id="' + id + '"]');
     if (card) focusTarget = card.querySelector('.thumb') || card || focusTarget;
     if (card && typeof card.scrollIntoView === 'function') {
@@ -9284,7 +9648,8 @@ function updateInfo() {
     const stats = collectVisibilityStats(0);
     const visible = stats.visible;
     const reasonText = formatHideReasonCounts(stats.counts, 4);
-    const text = `表示 ${visible} / 全体 ${state.items.list.length} / エラー ${state.items.errorCount}${reasonText ? ' / 非表示 ' + reasonText : ''}`;
+    const warning = state.crawl.admission ? `通信受付制限あり (${state.crawl.admission}) / ` : '';
+    const text = `${warning}表示 ${visible} / 全体 ${state.items.list.length} / エラー ${state.items.errorCount}${reasonText ? ' / 非表示 ' + reasonText : ''}`;
     state.ui.infoPendingText = '';
     if (text !== state.ui.info.textContent) {
       state.ui.info.textContent = text;
@@ -9495,7 +9860,7 @@ function allowOpen(url) {
 }
 
 function openExternal(url, from) {
-  if (!allowOpen(url)) return false;
+  if (!checkShell() || !allowOpen(url)) return false;
   let w = null;
   try {
     w = window.open(url, '_blank', 'noopener,noreferrer');
@@ -9529,12 +9894,14 @@ function publishPayloadCompletion(status, detail) {
 }
 
 async function copyText(text) {
+  if (!checkShell()) return false;
   if (navigator.clipboard && navigator.clipboard.writeText) {
     try {
       await navigator.clipboard.writeText(text);
       return true;
     } catch (e) {}
   }
+  if (!checkShell()) return false;
   let ta = null;
   try {
     ta = document.createElement('textarea');
@@ -9560,7 +9927,7 @@ async function copyText(text) {
       return true;
     } catch (e) {}
   }
-  showCopyModal(text);
+  if (checkShell()) showCopyModal(text);
   return false;
 }
 
@@ -9641,12 +10008,9 @@ function queueOriginalUpgrade(item) {
   if(!original || original===preview || !img || !img.complete || !img.naturalWidth ||
       !isSameLoadedSrc(img.currentSrc||img.src,preview) || isSourceSuppressed(item) ||
       isExcludedLiveImage(preview) || isExcludedLiveImage(original))return;
-  item.__listPreviewUrl='';
+  if(item.__listUpgradePreview || item.__upgradeFailedFor===original)return;
   item.__listUpgradePreview=preview;
-  item.__thumbLoaded=false;
   item.__thumbRetry=0;
-  item.__renderUrl=original;
-  img.dataset.src=original;
   // A quality upgrade must not jump ahead of first-time visible thumbnails.
   thumbEnqueue(item,false);
 }
@@ -9666,7 +10030,7 @@ function getDisplayUrl(item) {
   return item.url;
 }
 
-function decodeWithTimeout(img, ms) {
+function decodeWithTimeout(img, ms, owner) {
   return new Promise(function(resolve) {
     let settled = false;
     let timer = null;
@@ -9674,8 +10038,10 @@ function decodeWithTimeout(img, ms) {
       if (settled) return;
       settled = true;
       try { if (timer !== null) clearTimeout(timer); } catch (e) {}
+      if(owner)owner.cancelDecode=null;
       resolve(ok);
     };
+    if(owner)owner.cancelDecode=()=>settle(false);
     try {
       if (!img || typeof img.decode !== 'function') return settle(false);
       timer = setTimeout(function() { settle(false); }, typeof ms === 'number' ? ms : 0);
@@ -9687,7 +10053,15 @@ function decodeWithTimeout(img, ms) {
 }
 
 function sleep(ms) {
-  return new Promise(function(resolve) { setTimeout(resolve, ms); });
+  return new Promise(function(resolve) {
+    const timer = setTimeout(wake, ms);
+    function wake() {
+      clearTimeout(timer);
+      state.wakeLazy = null;
+      resolve();
+    }
+    state.wakeLazy = wake;
+  });
 }
 
 function markThumbProgress() {
@@ -9739,7 +10113,7 @@ function pickStuckThumbCandidate(now, stallMs) {
   for (let i = 0; i < list.length; i += 1) {
     const item = list[i];
     if (!item || !item.__thumbLoading || !item.__thumbCtx || typeof item.__thumbCtx.abort !== 'function') continue;
-    if (item.__failed || item.__thumbLoaded) continue;
+    if (item.__failed || (item.__thumbLoaded && !item.__listUpgradePreview)) continue;
     const cnt = state.wd.thumbKickMap.get(item.id) || 0;
     if (maxKick && cnt >= maxKick) continue;
     const startedAt = item.__thumbStartedAt || 0;
@@ -9791,7 +10165,7 @@ function tickWatchdog() {
           } catch (e) {}
           item.__thumbLoading = false;
           item.__thumbCtx = null;
-          if (item.card) showThumbOverlay(item.card, 'LOADING');
+          if (item.card && !item.__thumbLoaded) showThumbOverlay(item.card, 'LOADING');
           thumbEnqueue(item);
           state.wd.thumbKickMap.set(item.id, cnt + 1);
           markThumbProgress();
@@ -9872,7 +10246,7 @@ function queueDomRescanRoot(root) {
     } catch (e) {}
     nextRoots.push(queued);
   }
-  if (removedDescendant) {
+  if (removedDescendant || nextRoots.length!==roots.length) {
     state.mo.roots = nextRoots;
     state.mo.rootSet = null;
   }
@@ -9927,13 +10301,13 @@ function compactDomRescanRoots(roots) {
   return out;
 }
 
-function scheduleDomRescan(reason, root) {
+function scheduleDomRescan(reason, root, invalidateOnly=false) {
   if (!state.cfg || !state.cfg.moEnabled) return;
   if (!state.mo) return;
   state.mo.dirty = true;
   state.mo.lastReason = reason || 'mo';
   if (root) queueDomRescanRoot(root);
-  else state.mo.full = true;
+  else if(!invalidateOnly)state.mo.full = true;
   if (state.mo.pending) return;
   state.mo.pending = true;
   if (state.mo.t) clearTimeout(state.mo.t);
@@ -9964,35 +10338,34 @@ function scheduleDomRescan(reason, root) {
 function normalizeDomRescanRoot(root) {
   if (!root || root.nodeType !== 1) return root;
   const tag = root.tagName ? root.tagName.toUpperCase() : '';
+  if(tag==='IMG' || tag==='PICTURE')return root.closest?.('a[href]') || root;
   if (tag !== 'SOURCE') return root;
   let parent = root.parentElement || null;
   while (parent) {
     const parentTag = parent.tagName ? parent.tagName.toUpperCase() : '';
-    if (parentTag === 'VIDEO' || parentTag === 'PICTURE') return parent;
+    if (parentTag === 'VIDEO' || parentTag === 'PICTURE') return normalizeDomRescanRoot(parent);
     parent = parent.parentElement || null;
   }
   return root;
 }
 
 function runDomRescanOnce(reason) {
-  if (state.abort && state.abort.aborted) return;
+  if (!isRunCurrent()) return;
   const moRescanStartedAt = perfStart('mo.rescan');
   perfCount('mo.rescan');
   const before = state.items.list.length;
-  const pendingRoots = (!state.mo.full && state.mo.roots && state.mo.roots.length) ? state.mo.roots.map(normalizeDomRescanRoot) : null;
-  const roots = pendingRoots && pendingRoots.length ? compactDomRescanRoots(pendingRoots) : null;
+  const roots=state.mo.full ? null : compactDomRescanRoots(state.mo.roots.map(normalizeDomRescanRoot));
   perfCount('mo.roots', roots ? roots.length : 0);
-  perfCount(roots && roots.length ? 'mo.partial' : 'mo.full');
+  perfCount(roots ? 'mo.partial' : 'mo.full');
   state.mo.roots = [];
   state.mo.rootSet = null;
   state.mo.full = false;
-  if (roots && roots.length) {
-    roots.forEach(function(root) {
-      if (root && root.isConnected !== false) addItems(extractFromDocument(root, 'dom', location.href));
-    });
-  } else {
-    addItems(extractFromDocument(document, 'dom', location.href));
+  // Commit visibility once, after all old owners have been replaced.
+  const batch=[];
+  for(const root of roots || [document]){
+    for(const item of extractFromDocument(root,'dom',location.href))batch.push(item);
   }
+  addItems(batch);
   state.items.orderDirty=true;
   scheduleApplyFilterSort('source-order');
   const after = state.items.list.length;
@@ -10065,12 +10438,22 @@ function setupMutationObserver() {
   };
   try {
     state.mo.obs = new MutationObserver(function(mutations) {
-      if (state.ui.disposed || !mutations || !mutations.length) return;
+      if (!mutations || !mutations.length || !isRunCurrent()) return;
       const moCallbackStartedAt = perfStart('mo.callback');
       perfCount('mo.callback');
       perfCount('mo.rawRecords', mutations.length);
       // Filter owned records before applying the legacy external-burst threshold.
       const external = mutations.filter(function(record) {
+        if(record.type==='attributes'){
+          const t=record.target, name=record.attributeName;
+          if((name===IMAGE_ATTR.original || name===IMAGE_ATTR.lazy) && t.tagName!=='IMG')return false;
+          if((name===SOURCE_ATTR.media || name===SOURCE_ATTR.type) && t.tagName!=='SOURCE')return false;
+          if((name===IMAGE_ATTR.width || name===IMAGE_ATTR.height) && t.tagName!=='IMG')return false;
+          if(name===IMAGE_ATTR.sizes && t.tagName!=='IMG' && t.tagName!=='SOURCE')return false;
+          if(name==='rel' && t.tagName!=='A')return false;
+          if(name==='open' && t.tagName!=='DETAILS')return false;
+          if(t.getAttribute && t.getAttribute(name)===record.oldValue)return false;
+        }
         if (record.attributeName==='data-href' && !isFacebookVideoDiv(record.target)) return false;
         // A generic data-id change must not contribute to the burst threshold.
         if (record.attributeName==='data-id' && (record.target.tagName!=='BLOCKQUOTE' ||
@@ -10089,67 +10472,28 @@ function setupMutationObserver() {
       if (state.crawl.linkSlots.size && mutations.some(m=>m.type==='childList' &&
           Array.prototype.some.call(m.removedNodes,n=>n.nodeType===1 &&
             (n.tagName==='A' || n.tagName==='IMG' || (n.childElementCount && n.querySelector('a[href],img')))))) markLinkOrderDirty();
-      const maxMut = state.cfg.moMaxMutations || 0;
-      if (!state.cfg.moBatchRoots) {
-        if (maxMut && mutations.length > maxMut) {
-          perfCount('mo.burst');
-          scheduleDomRescan('burst');
-          perfEnd('mo.callback', moCallbackStartedAt);
-          return;
-        }
-        let reason = '';
-        let relevantCount = 0;
-        let firstRoot = null;
-        for (let i = 0; i < mutations.length; i += 1) {
-          const m = mutations[i];
-          if (m.type === 'childList') {
-            const nodes = m.addedNodes || [];
-            for (let j = 0; j < nodes.length; j += 1) {
-              const r = findReasonFromNode(nodes[j]);
-              if (!r) continue;
-              relevantCount += 1;
-              if (!reason) reason = r;
-              if (nodes[j] && nodes[j].nodeType === 1) {
-                if (!firstRoot) firstRoot = nodes[j];
-                queueDomRescanRoot(nodes[j]);
-              } else {
-                state.mo.full = true;
-              }
-            }
-          } else if (m.type === 'attributes') {
-            const name = m.attributeName || '';
-            const t = m.target;
-            if (t && t.nodeType === 1) {
-              if (name && t.getAttribute) {
-                const oldValue = m.oldValue == null ? '' : String(m.oldValue);
-                const newValue = String(t.getAttribute(name) || '');
-                if (oldValue === newValue) continue;
-              }
-              if (isSelfMutationNode(t)) continue;
-              const tr = reasonFromTag(t.tagName,t) || (/^(class|style|hidden)$/.test(name) && t.querySelector && t.querySelector('img,'+VIDEO_PLACEHOLDERS) ? 'attr-media-ancestor' : '');
-              if (tr && name) {
-                relevantCount += 1;
-                if (!reason) reason = 'attr-' + name;
-                if (!firstRoot) firstRoot = t;
-                queueDomRescanRoot(t);
-              }
-            }
+      let invalidated=false;
+      for(const m of mutations){
+        if(m.attributeName==='href' && m.target.tagName==='A')retireImageSources(m.target);
+        if(m.type!=='childList')continue;
+        for(const n of m.removedNodes || []){
+          if(n.nodeType!==1 || isSelfMutationNode(n))continue;
+          if(n.tagName==='IMG' || n.tagName==='A' || liveSourcesByElement.has(n)){
+            retireImageSources(n);invalidated=true;
+          }
+          if(n.childElementCount)for(const el of n.querySelectorAll('img,a')){
+            retireImageSources(el);invalidated=true;
+          }
+          if(n.tagName==='SOURCE' || m.target.tagName==='A' || m.target.tagName==='PICTURE'){
+            queueDomRescanRoot(m.target);invalidated=true;
           }
         }
-        if (relevantCount) {
-          perfCount('mo.relevant', relevantCount);
-          if (state.mo.full) {
-            perfCount('mo.fullFallback');
-            scheduleDomRescan(reason || 'burst', null);
-          } else {
-            perfCount('mo.relevantRoot', state.mo.roots ? state.mo.roots.length : 0);
-            scheduleDomRescan(reason, firstRoot || (state.mo.roots && state.mo.roots[0]) || null);
-          }
-        }
-        perfEnd('mo.callback', moCallbackStartedAt);
-        return;
       }
-
+      if(invalidated){
+        state.items.orderDirty=true;
+        scheduleDomRescan('removed',null,true);
+      }
+      const maxMut=state.cfg.moMaxMutations;
       let reason = '';
       let relevantCount = 0;
       for (let i = 0; i < mutations.length; i += 1) {
@@ -10169,13 +10513,7 @@ function setupMutationObserver() {
           const name = m.attributeName || '';
           const t = m.target;
           if (t && t.nodeType === 1) {
-            if (name && t.getAttribute) {
-              const oldValue = m.oldValue == null ? '' : String(m.oldValue);
-              const newValue = String(t.getAttribute(name) || '');
-              if (oldValue === newValue) continue;
-            }
-            if (isSelfMutationNode(t)) continue;
-            const tr = reasonFromTag(t.tagName,t) || (/^(class|style|hidden)$/.test(name) && t.querySelector && t.querySelector('img,'+VIDEO_PLACEHOLDERS) ? 'attr-media-ancestor' : '');
+            const tr = reasonFromTag(t.tagName,t) || (/^(class|style|hidden|aria-hidden|open)$/.test(name) && t.querySelector && (t.querySelector('img,'+VIDEO_PLACEHOLDERS) || t.querySelector('a[href]')) ? 'attr-media-ancestor' : '');
             if (tr && name) {
               relevantCount += 1;
               if (!reason) reason = 'attr-' + name;
@@ -10185,6 +10523,9 @@ function setupMutationObserver() {
         }
       }
       if (relevantCount) {
+        if(!state.cfg.moBatchRoots && maxMut && relevantCount>maxMut){
+          perfCount('mo.burst');state.mo.full=true;
+        }
         perfCount('mo.relevant', relevantCount);
         if (state.mo.full) {
           perfCount('mo.fullFallback');
@@ -10210,14 +10551,21 @@ function setupMutationObserver() {
 }
 
 function maybeFinalize() {
-  if (finalizeOnce) return;
-  if (state.crawl.started && !state.crawl.done) return;
-  finalize('ok', { items: state.items.list.length, errors: state.items.errorCount });
+  const c = state.crawl;
+  if (c.inFlight || c.cssPending || c.timer) return;
+  if (c.stop) c.done = true;
+  if (finalizeOnce || state.initialPending || !c.done) return;
+  if (state.ending && !state.ending.cleaned) return;
+  const detail = {items:state.items.list.length, errors:state.items.errorCount,
+    reason:state.ending?.reason || state.abort.reason || c.admission || 'complete'};
+  if (state.ending?.failed) detail.message = state.ending.message;
+  finalize(state.ending?.failed ? 'error' : 'ok', detail);
 }
 
 async function main() {
   try {
-    guardAndCleanup();
+    if (!guardAndCleanup()) return;
+    state.initialPending = true;
     initEnv();
     initCfg();
     perfMarkOnce('run.start');
@@ -10227,8 +10575,8 @@ async function main() {
     createShell();
     mountShell(0);
     (function waitForUiLock(tries) {
-      if (state.ui.disposed || window[FMP_RUNTIME_KEY] !== state.runtime) return;
-      if (isUiVisible(state)) {
+      if (state.ending || state.ui.disposed || !ownsRun()) return;
+      if (isUiVisible(state) && checkShell()) {
         perfMarkOnce('shell.visible');
         lockPage(state);
         return;
@@ -10237,17 +10585,7 @@ async function main() {
         requestAnimationFrame(function() { waitForUiLock(tries + 1); });
       }
     })(0);
-    setTimeout(function() {
-      if (!isRunCurrent()) return;
-      if (isUiVisible(state)) {
-        perfMarkOnce('shell.visible');
-        lockPage(state);
-        return;
-      }
-      unlockPage(state);
-      cleanupUi();
-      showBootBadgeGlobal('panel not visible (scroll restored)');
-    }, 800);
+    watchShell();
 
     publishDebugGlobals();
     if (typeof window.__FMP_ON_LB_CLOSE__ === 'undefined') window.__FMP_ON_LB_CLOSE__ = null;
@@ -10302,7 +10640,7 @@ async function main() {
       state.crawl.timer = setTimeout(function() {
         state.crawl.timer = 0;
         if (!isRunCurrent()) return;
-        startCrawl();
+        startCrawl().catch(e => disposeRun('start', e));
       }, delay);
     } else {
       state.crawl.done = true;
@@ -10310,20 +10648,10 @@ async function main() {
       maybeFinalize();
     }
   } catch (e) {
-    if (!isRunCurrent()) return;
-    const msg = e && e.message ? e.message : String(e);
-    if (state.ui && state.ui.info) {
-      if (state.ui.infoTimer) {
-        clearTimeout(state.ui.infoTimer);
-        state.ui.infoTimer = 0;
-      }
-      state.ui.info.textContent = 'fatal: ' + msg;
-    }
-    if (state.ui && state.ui.progress) {
-      updateProgress('fatal', 'main');
-    }
-    if (state.log && state.log.push) state.log.push('error', msg);
-    finalize('error', { message: msg, phase: 'main' });
+    disposeRun('main', e);
+  } finally {
+    state.initialPending = false;
+    maybeFinalize();
   }
 }
 
