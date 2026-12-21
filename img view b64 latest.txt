@@ -10,10 +10,9 @@ javascript:(function(){
 /* rev3.0.4: maintenance-only cleanup; full revision history through
  * rev3.0.3 remains in the archived source. Preserve all active features,
  * dormant acquisition paths, Safari fallbacks and acceptance tests.
- * Reuse responsive class decisions within each synchronous CSS-rule pass.
  */
 const SCRIPT_NAME = 'img view b64';
-const SCRIPT_REV = '3.0.16';
+const SCRIPT_REV = '3.0.17';
 const IMAGE_ATTR={width:'width',height:'height',sizes:'sizes',original:'data-original',lazy:'data-lazy',data:'data-src',set:'srcset',lazySet:'data-srcset',src:'src'};
 const SOURCE_ATTR={sizes:IMAGE_ATTR.sizes,type:'type',media:'media',set:IMAGE_ATTR.set,lazySet:IMAGE_ATTR.lazySet,src:IMAGE_ATTR.src};
 const BLANK_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
@@ -399,8 +398,12 @@ function ownsRun() {
 
 function checkShell() {
   if (state.ending || state.ui.disposed) return false;
-  if (!ownsRun() || !state.ui.root?.isConnected || document.getElementById(ROOT_ID) !== state.ui.root) {
-    disposeRun('root-lost');
+  const body = document.body || null;
+  if (!state.ui.mountBody && body) state.ui.mountBody = body;
+  const documentReplaced = state.ui.mountDocumentElement !== document.documentElement ||
+    (!!state.ui.mountBody && state.ui.mountBody !== body);
+  if (!ownsRun() || documentReplaced || !state.ui.root?.isConnected || document.getElementById(ROOT_ID) !== state.ui.root) {
+    disposeRun(documentReplaced ? 'document-replaced' : 'root-lost');
     return false;
   }
   return true;
@@ -774,6 +777,11 @@ function cleanupUi() {
 }
 
 function guardAndCleanup() {
+  const transition = Symbol.for('FMP.lifecycle.transition.1');
+  if (document[transition]) return false;
+  const ticket = {};
+  document[transition] = ticket;
+  try {
   try {
     const previousRuntime = window[FMP_RUNTIME_KEY];
     if (previousRuntime && typeof previousRuntime.dispose === 'function') {
@@ -784,12 +792,15 @@ function guardAndCleanup() {
   } catch (e) {}
   try {
     const root = document.getElementById(ROOT_ID);
-    const htmlLocked = document.documentElement && document.documentElement.style.overflow === 'hidden';
-    const bodyLocked = document.body && document.body.style.overflow === 'hidden';
-    const htmlMarked = document.documentElement && document.documentElement.dataset && document.documentElement.dataset.fmpLocked === '1';
-    const bodyMarked = document.body && document.body.dataset && document.body.dataset.fmpLocked === '1';
-    if (!root && (htmlLocked || bodyLocked) && (htmlMarked || bodyMarked)) {
-      unlockPage(state);
+    // A legacy marker is evidence, not ownership or a restoration value.
+    if (!root && !state.ui.pageLocks?.length) {
+      const hits = [];
+      for (const [name, el] of [['html', document.documentElement], ['body', document.body]]) {
+        if (el?.dataset?.fmpLocked !== '1') continue;
+        const axes = ['x', 'y'].filter(axis => el.style.getPropertyValue('overflow-' + axis) === 'hidden');
+        if (axes.length) hits.push(name + ':' + axes.join(','));
+      }
+      if (hits.length) state.log.legacyLock = hits.join(' ');
     }
   } catch (e) {}
   try {
@@ -819,6 +830,9 @@ function guardAndCleanup() {
   setActiveMarker(true);
   publishRuntime();
   return true;
+  } finally {
+    if (document[transition] === ticket) delete document[transition];
+  }
 }
 
 let finalizeOnce = false;
@@ -837,12 +851,23 @@ function finalize(status, detail) {
 // An already-notified run can still own a boost, UI, and page lock.
 function disposeRun(reason, error) {
   if (state.ending) return;
+  const transition = Symbol.for('FMP.lifecycle.transition.1');
+  const ticket = document[transition] || {};
+  const acquired = !document[transition];
+  if (acquired) document[transition] = ticket;
+  try {
   state.ending = {reason, failed:arguments.length > 1, message:String(error || '')};
   if (state.ending.failed) state.log.push?.('error', reason + ': ' + state.ending.message);
   state.ui.shellObserver?.disconnect();
   state.ui.shellObserver = null;
+  state.ui.refreshShellWatch = null;
   clearTimeout(state.ui.shellTimer);
-  abortAll(reason);
+  try {
+    abortAll(reason);
+  } catch (e) {
+    state.ending.failed = true;
+    state.ending.message = [state.ending.message, 'abort: ' + String(e)].filter(Boolean).join('; ');
+  }
   if (ownsRun()) window.__FMP_RUNNING__ = false;
   try { cleanupUi(); }
   finally {
@@ -852,17 +877,33 @@ function disposeRun(reason, error) {
       clearDebugGlobals();
     }
     state.ending.cleaned = true;
+    if (acquired && document[transition] === ticket) delete document[transition];
     maybeFinalize();
+  }
+  } finally {
+    if (acquired && document[transition] === ticket) delete document[transition];
   }
 }
 
 /* Shell lifetime is independent of the acquisition observer (stopped by STOP). */
 function watchShell() {
-  const observer = state.ui.shellObserver = new MutationObserver(checkShell);
-  observer.observe(state.ui.root, {attributes:true, attributeFilter:['id']});
-  for (let node = state.ui.root.parentNode; node; node = node.parentNode) {
-    observer.observe(node, {childList:true});
+  if (state.ending || state.ui.disposed || !ownsRun() || state.ui.shellObserver) return;
+  let ancestors = null;
+  function refreshShellWatch() {
+    if (state.ui.shellObserver !== observer) return;
+    const next = [];
+    for (let node = state.ui.root.parentNode; node; node = node.parentNode) next.push(node);
+    if (ancestors && next.length === ancestors.length && next.every((node, i) => node === ancestors[i])) return;
+    observer.disconnect();
+    observer.observe(state.ui.root, {attributes:true, attributeFilter:['id']});
+    for (const node of next) observer.observe(node, {childList:true});
+    ancestors = next;
   }
+  const observer = state.ui.shellObserver = new MutationObserver(function() {
+    if (checkShell()) refreshShellWatch();
+  });
+  state.ui.refreshShellWatch = refreshShellWatch;
+  refreshShellWatch();
   state.ui.shellTimer = setTimeout(function() {
     if (!checkShell()) return;
     if (isUiVisible(state)) {
@@ -1085,6 +1126,7 @@ function initLogger() {
       'hidden: ' + hidden,
       'error: ' + state.items.errorCount,
       'filter: ' + (state.filter && state.filter.key ? state.filter.key : ''),
+      ...(state.log.legacyLock ? ['possible_legacy_lock: ' + state.log.legacyLock] : []),
       'hidden_reason: ' + (reasonSummary || '(none)')
     ].concat(state.log.unresolvedShort ? ['短縮URL未解決: '+Array.from(state.log.unresolvedShort).join(', ')] : []).join('\n');
     const ring = state.log.ring.length ? state.log.ring.join('\n') : '(none)';
@@ -1153,12 +1195,24 @@ function abortAll(reason) {
   c.queue.length = c.queueHead = 0;
   c.queueDedup.clear();
   c.queuePriority.clear();
-  restoreLazyScroll();
-  state.wakeLazy?.();
-  disconnectMutationObserver();
-  stopWatchdog();
+  const failures = [];
+  const release = (name, fn) => {
+    try { fn(); } catch (e) { failures.push(name + ': ' + String(e)); }
+  };
+  release('scroll', restoreLazyScroll);
+  release('wake', () => state.wakeLazy?.());
+  release('observer', disconnectMutationObserver);
+  release('watchdog', stopWatchdog);
   // Only the owning job removes its controller on settlement.
-  for (const controller of state.abort.controllers) requestAbort(controller);
+  for (const controller of state.abort.controllers) release('controller', () => requestAbort(controller));
+  if (failures.length) {
+    const message = failures.join('; ');
+    if (state.ending) {
+      state.ending.failed = true;
+      state.ending.message = [state.ending.message, message].filter(Boolean).join('; ');
+    }
+    state.log.push?.('error', message);
+  }
   perfCount('abort');
   state.log.push?.('abort', 'reason=' + state.abort.reason + ' reserved=' + c.visited.size + ' submitted=' + c.submitted + ' inFlight=' + c.inFlight);
   if (!state.ending) updateProgress('idle', 'stopped');
@@ -1537,22 +1591,40 @@ function getDeclaredOriginalIdentity(img, url, base) {
 
 function pickBestFromSrcset(srcset) {
   if (!srcset) return '';
-  const parts = srcset.split(',');
-  let bestUrl = '';
-  let bestScore = -1;
-  parts.forEach(function(part) {
-    const seg = part.trim().split(/\s+/);
-    if (!seg[0]) return;
-    let score = 1;
-    if (seg[1]) {
-      if (seg[1].endsWith('w')) score = parseInt(seg[1], 10) || 1;
-      if (seg[1].endsWith('x')) score = (parseFloat(seg[1]) || 1) * 1000;
+  const space=c=>/[\t\n\f\r ]/.test(c);
+  let bestUrl='', bestScore=-1, i=0;
+  while(i<srcset.length){
+    while(i<srcset.length && (space(srcset[i]) || srcset[i]===','))i++;
+    const start=i;
+    while(i<srcset.length && !space(srcset[i]))i++;
+    let end=i, descriptor='';
+    // Only trailing commas terminate a URL token. Consume malformed
+    // descriptors as a unit, including commas inside parentheses.
+    while(end>start && srcset[end-1]===',')end--;
+    if(end===i){
+      let paren=false;
+      while(i<srcset.length){
+        const c=srcset[i];
+        if(c===',' && !paren)break;
+        if(c==='(')paren=true;
+        if(c===')')paren=false;
+        i++;
+      }
+      descriptor=srcset.slice(end,i).trim();
     }
-    if (score > bestScore) {
-      bestScore = score;
-      bestUrl = seg[0];
+    const url=srcset.slice(start,end);
+    if(!url || /^data:/i.test(url))continue;
+    let score=1;
+    if(descriptor){
+      const width=/^\d+w$/.test(descriptor);
+      if(!width && !/^(?:\d+|\d*\.\d+)(?:[eE][+-]?\d+)?x$/.test(descriptor))continue;
+      const n=Number(descriptor.slice(0,-1));
+      if(width && !n)continue;
+      score=width?n:(n||1)*1000;
+      if(!Number.isFinite(score))continue;
     }
-  });
+    if(score>bestScore){bestScore=score;bestUrl=url;}
+  }
   return bestUrl;
 }
 
@@ -2716,7 +2788,7 @@ function isFacebookVideoDiv(node) {
   return node.tagName==='DIV' && node.hasAttribute('data-href') && node.matches('div.fb-video');
 }
 
-function extractFromDocument(doc, source, baseUrl, responsiveHidden, viewerRoot) {
+function extractFromDocument(doc, source, baseUrl, viewerRoot) {
   const items = [];
   const orderCache = new WeakMap();
   const cssHiddenCache=new WeakMap();
@@ -2769,7 +2841,6 @@ function extractFromDocument(doc, source, baseUrl, responsiveHidden, viewerRoot)
   const imgs = queryAllIncludingRoot(doc, 'img');
   imgs.forEach(function(img) {
     retireImageSources(img);
-    if (responsiveHidden && responsiveHidden.has(img)) return;
     const scopeInfo = getScopedInfo(img);
     if (scopeInfo.skip || isNavigationThumbnail(img,baseUrl,mediaBase)) return;
     const urls = collectImageUrls(img, mediaBase);
@@ -2864,8 +2935,6 @@ function extractFromDocument(doc, source, baseUrl, responsiveHidden, viewerRoot)
       }
     }
     const linkImg = a.querySelector ? a.querySelector('img') : null;
-    if (responsiveHidden && linkImg && !String(a.textContent || '').trim() &&
-        Array.from(a.querySelectorAll('img')).every(img=>responsiveHidden.has(img))) return;
     const linkSize = linkImg ? getImgSize(linkImg) : { w: 0, h: 0 };
     // Parse a provider's own URL before applying generic image URL unwrapping.
     const directImgur = getImgurDirectMedia(concreteHref);
@@ -4179,212 +4248,9 @@ function logIncomplete(job, result) {
   state.log.push('crawl', 'skip ' + result.kind + ' ' + (result.reason || '') + ' ' + job.url);
 }
 
-// Detached documents have no computed CSS. Apply only explicit complementary
-// media rules to paired sibling IMG variants. Do not guess from viewport names
-// alone, mount foreign DOM, load scripts, or bypass browser blockers.
-const RESPONSIVE_PAIRS=[['pc','sp'],['pc-only','sp-only'],['desktop','mobile'],['desktop-only','mobile-only']];
-const RESPONSIVE_CLASSES=new Set(RESPONSIVE_PAIRS.flat().map(n=>'.'+n));
-const RESPONSIVE_CSS_MAX=8,RESPONSIVE_CSS_BYTES=524288,RESPONSIVE_CSS_TOTAL=1572864;
-function responsiveSiblingPairs(doc,base) {
-  const out=[];
-  for(const names of RESPONSIVE_PAIRS){
-    const [a,b]=names;
-    const candidates=doc.querySelectorAll('img.'+a);
-    for(const first of candidates){
-      if(out.length>=256)return out;
-      if(first.classList.contains(b) || !first.parentElement)continue;
-      const siblings=Array.from(first.parentElement.children).filter(e=>e.tagName==='IMG');
-      const peers=siblings.filter(e=>e.classList.contains(b)&&!e.classList.contains(a));
-      if(peers.length!==1 || siblings.filter(e=>e.classList.contains(a)).length!==1)continue;
-      const second=peers[0];
-      // Require matching rendition filenames or matching nonempty alt text
-      // plus a shared two-image slot. Class names alone are not identity.
-      const file=e=>{
-        try{
-          const u=new URL(e.getAttribute('data-original')||e.getAttribute('data-src')||e.getAttribute('src')||'',base);
-          if(!/^https?:$/.test(u.protocol))return '';
-          return u.origin+u.pathname.replace(/(?:^|\/)(?:sp|pc|mobile|desktop)[_-](?=[^/]+$)/i,'/').replace(/[_-](?:sp|pc|mobile|desktop)(?=\.[a-z0-9]+$)/i,'')+u.search;
-        }catch(e){return '';}
-      };
-      const x=file(first),y=file(second);
-      const alt=(first.getAttribute('alt')||'').trim();
-      if(!(x && x===y) && !(siblings.length===2 && alt && alt===(second.getAttribute('alt')||'').trim()))continue;
-      out.push({names,first,second});
-    }
-  }
-  return out;
-}
-
-function readResponsiveRules(rules,out,media) {
-  for(const rule of rules){
-    // Only CSSMediaRule and simple class selectors with important display
-    // declarations are supported. Unknown nested contexts are not evaluated.
-    if(rule.type===4 && rule.cssRules){
-      const q=rule.conditionText||rule.media.mediaText;
-      if(media.length<3)readResponsiveRules(rule.cssRules,out,media.concat(q));
-    }else if(rule.type===1 && rule.style){
-      const sel=(rule.selectorText||'').trim();
-      if(!RESPONSIVE_CLASSES.has(sel))continue;
-      const display=rule.style.getPropertyValue('display').trim().toLowerCase();
-      if(!display)continue;
-      out.push({name:sel.slice(1),display,important:rule.style.getPropertyPriority('display')==='important',media});
-    }
-  }
-}
-function parseResponsiveCss(text) {
-  if(!text || text.length>RESPONSIVE_CSS_BYTES || typeof CSSStyleSheet!=='function')return [];
-  try{
-    const sheet=new CSSStyleSheet();
-    sheet.replaceSync(text);
-    const out=[];readResponsiveRules(sheet.cssRules,out,[]);return out;
-  }catch(e){return [];}
-}
-async function loadCss(job) {
-  const {url,controller} = job, signal = controller.signal;
-  // Page deadlines withdraw individual subscribers. Allow a later joiner
-  // its own remaining page time, with an independent run-job backstop.
-  let timer;
-  try {
-    timer = setTimeout(() => requestAbort(controller), 2 * state.cfg.crawlTimeoutMs);
-    for (const sheet of document.styleSheets) {
-      if (sheet.href !== url || sheet.disabled) continue;
-      try {
-        const out = [];
-        readResponsiveRules(sheet.cssRules, out, []);
-        return out;
-      } catch (e) {}
-    }
-    if (state.crawl.responsiveCssBytes >= RESPONSIVE_CSS_TOTAL) return [];
-    const res = await fetchOwned(job, {signal, credentials:'same-origin', redirect:'error'}, 'css');
-    if (signal.aborted || !isRunCurrent()) return null;
-    if (!res.ok) { logIncomplete(job,{kind:'http',reason:res.status}); return null; }
-    const len = Number(res.headers.get('content-length') || 0);
-    if (new URL(res.url || url).origin !== location.origin || res.status === 206 ||
-        !/^text\/css(?:;|$)/i.test(res.headers.get('content-type') || '') ||
-        len > RESPONSIVE_CSS_BYTES || len > RESPONSIVE_CSS_TOTAL - state.crawl.responsiveCssBytes) {
-      logIncomplete(job,{kind:'css-ineligible'});
-      return [];
-    }
-    const result = await readResponseTextLimited(job, RESPONSIVE_CSS_BYTES, RESPONSIVE_CSS_BYTES, true);
-    if (result.kind !== 'complete') {
-      logIncomplete(job,result);
-      return result.kind === 'capped' ? [] : null;
-    }
-    if (signal.aborted || !isRunCurrent()) return null;
-    return parseResponsiveCss(result.text);
-  } catch (e) {
-    logIncomplete(job,{kind:signal.aborted?'aborted':'failed', reason:String(e)});
-    return null;
-  } finally {
-    try { await releaseBody(job); }
-    finally {
-      clearTimeout(timer);
-      state.abort.controllers.delete(controller);
-      // A cached stylesheet must not pin the response or a locked reader.
-      job.reader = job.response = null;
-    }
-  }
-}
-
-async function responsiveRulesForUrl(url, signal) {
-  const c = state.crawl, map = c.responsiveCss;
-  if (signal.aborted || !isRunCurrent()) return [];
-  let job = map.get(url);
-  if (!job) {
-    // Retries spend the same run budget as first attempts. Cache only
-    // settled rules or definite ineligibility, never a transient failure.
-    if (c.cssAttempts >= RESPONSIVE_CSS_MAX) return [];
-    job = {url, controller:makeController(), users:0, settled:false};
-    map.set(url,job);
-    c.cssAttempts++;
-    c.cssPending++;
-    job.work = loadCss(job).then(rules => {
-      if (rules === null && map.get(url) === job) map.delete(url);
-      return rules || [];
-    }).finally(() => {
-      job.settled = true;
-      job.controller = null;
-      c.cssPending--;
-      if (!c.inFlight && c.started && !c.done) pumpCrawl();
-      else maybeFinalize();
-    });
-  }
-  job.users++;
-  try { return await interruptible(job.work,signal); }
-  catch (e) { return []; }
-  finally {
-    if (!--job.users && !job.settled) {
-      if (map.get(url) === job) map.delete(url);
-      requestAbort(job.controller);
-    }
-  }
-}
-function responsiveHiddenSide(pair,rules,cache=new Map()) {
-  const side=name=>{
-    if(cache.has(name))return cache.get(name);
-    const rs=rules.filter(r=>r.name===name);
-    const hidden=rs.filter(r=>r.important && r.display==='none' && r.media.length);
-    const matches=r=>r.media.every(q=>{try{return matchMedia(q).matches;}catch(e){return false;}});
-    const active=rs.filter(matches);
-    // Require an explicit responsive hide rule for BOTH sides, and no
-    // active conflicting visible declaration. Never infer an absent rule.
-    const result={declared:hidden.length>0,hidden:hidden.some(matches),
-      conflict:active.some(r=>r.display!=='none'),unconditional:rs.some(r=>r.display==='none'&&!r.media.length)};
-    cache.set(name,result);
-    return result;
-  };
-  const a=side(pair.names[0]),b=side(pair.names[1]);
-  if(!a.declared||!b.declared||a.conflict||b.conflict||a.unconditional||b.unconditional||a.hidden===b.hidden)return null;
-  return a.hidden?pair.first:pair.second;
-}
-async function getDetachedResponsiveHidden(doc,page,signal) {
-  const pairs=responsiveSiblingPairs(doc,getMediaDocumentBase(doc,page));
-  if(!pairs.length)return null;
-  const rules=[];
-  // Do not combine pre-await stylesheet selection with a changed media gate.
-  const gates = new Map();
-  function accepts(q) {
-    if (!q) return true;
-    if (!gates.has(q)) gates.set(q, matchMedia(q).matches);
-    return gates.get(q);
-  }
-  for(const style of Array.from(doc.querySelectorAll('style')).slice(0,8)){
-    if(!accepts(style.media))continue;
-    rules.push(...parseResponsiveCss(style.textContent));
-  }
-  const base=getMediaDocumentBase(doc,page);
-  // Prioritize conventional shared/responsive stylesheets, never unrelated
-  // font or third-party files; no new crawl pages or unbounded CSS discovery.
-  const urls=[];
-  for(const link of doc.querySelectorAll('link[rel~="stylesheet"][href]')){
-    if(link.hasAttribute('disabled') || !accepts(link.media))continue;
-    const url=resolveMediaReference(link.getAttribute('href'),base);
-    if(!url || !isSameOriginUrl(url))continue;
-    try{
-      if(!/(?:^|\/)(?:common|style|responsive|layout|main|index|base)(?:[-_.][^/]*)?\.css$/i.test(new URL(url).pathname))continue;
-    }catch(e){continue;}
-    if(!urls.includes(url))urls.push(url);
-  }
-  // At most four CSS resources per qualifying document, eight per run.
-  // Existing crawl cancellation and timeout also cover these reads.
-  const sideCache=new Map();
-  for(const url of urls.slice(0,4)){
-    if(signal && signal.aborted)return null;
-    rules.push(...await responsiveRulesForUrl(url,signal));
-    if (signal.aborted || !isRunCurrent()) return null;
-    for (const [q,matched] of gates) if (matched !== matchMedia(q).matches) return null;
-    sideCache.clear(); // rules/viewport may change across the await
-    if(pairs.every(p=>responsiveHiddenSide(p,rules,sideCache)))break;
-  }
-  const hidden=new WeakSet();let count=0;
-  for(const pair of pairs){
-    const el=responsiveHiddenSide(pair,rules,sideCache);
-    if(el){hidden.add(el);count++;}
-  }
-  if(count){perfCount('crawl.responsive.hidden',count);state.log.push('crawl','responsive hidden='+count+' '+page);}
-  return count?hidden:null;
-}
-
+// Detached CSS cannot establish image identity or future visibility. Keep both URLs.
+// Retain limits for the shared transport only.
+const RESPONSIVE_CSS_MAX=8,RESPONSIVE_CSS_TOTAL=1572864;
 function qualifyImageViewer(doc,page,kind) {
   const root=doc.querySelector('main,article,[role="main"],#main,#content,.content')||doc.body;
   if(!root)return null;
@@ -4481,9 +4347,8 @@ async function crawlFetch(url) {
       state.crawl.contentRoutes.set(normalizeCrawlUrl(responseUrl),'gallery');
       if (responseUrl!==url) recordLinkEdge(normalizeCrawlUrl(url),normalizeCrawlUrl(responseUrl),0);
     }
-    const responsiveHidden = await getDetachedResponsiveHidden(doc,responseUrl,controller.signal);
     if (crawlStopped()) return;
-    const items = extractFromDocument(doc, 'crawl', responseUrl, responsiveHidden, viewerRoot);
+    const items = extractFromDocument(doc, 'crawl', responseUrl, viewerRoot);
     if (crawlStopped()) return;
     if (!items.length) {
       state.log.push('crawl', '0 items (strict body-only) ' + url);
@@ -5097,6 +4962,13 @@ function createShell() {
   grid.className = 'grid';
 
   panel.appendChild(header);
+  if (state.log.legacyLock) {
+    const notice = document.createElement('div');
+    notice.className = 'info';
+    notice.setAttribute('role', 'status');
+    notice.textContent = '旧スクロールロックの可能性があります。元の設定は不明のため保持しました。閉じてもスクロールできない場合は、入力内容を保存してページを再読み込みしてください。';
+    panel.appendChild(notice);
+  }
   panel.appendChild(filterBar);
   panel.appendChild(info);
   panel.appendChild(progress);
@@ -5261,13 +5133,21 @@ function setGridDensity(mode) {
 }
 
 function mountShell(attempt) {
+  if (state.ending || state.ui.disposed || !ownsRun()) return;
   const root = state.ui.root;
-  if (!root || root.isConnected) return;
-  const host = document.body || document.documentElement;
-  try {
-    if (host) host.appendChild(root);
-  } catch (e) {}
-  if (root.isConnected) perfCount('shell.mount');
+  if (!root) return;
+  if (!root.isConnected) {
+    const host = document.body || document.documentElement;
+    try {
+      if (host) host.appendChild(root);
+    } catch (e) {}
+  }
+  if (root.isConnected) {
+    state.ui.mountDocumentElement = document.documentElement;
+    state.ui.mountBody = document.body || null;
+    state.ui.refreshShellWatch?.();
+    perfCount('shell.mount');
+  }
   if (!root.isConnected && (attempt || 0) < 12) {
     requestAnimationFrame(function() { mountShell((attempt || 0) + 1); });
   }
@@ -5275,31 +5155,35 @@ function mountShell(attempt) {
 
 function lockPage(state) {
   if (state.ui.locked) return;
-  try { state.ui.prevOverflow = document.documentElement.style.overflow || ''; } catch (e) {}
-  try { state.ui.prevBodyOverflow = document.body ? (document.body.style.overflow || '') : ''; } catch (e) {}
-  try { document.documentElement.style.overflow = 'hidden'; } catch (e) {}
-  try { if (document.body) document.body.style.overflow = 'hidden'; } catch (e) {}
-  try { if (document.documentElement) document.documentElement.dataset.fmpLocked = '1'; } catch (e) {}
-  try { if (document.body) document.body.dataset.fmpLocked = '1'; } catch (e) {}
+  state.ui.pageLocks = [];
+  for (const el of [document.documentElement, document.body]) {
+    if (!el) continue;
+    const style = el.style;
+    for (const axis of ['overflow-x', 'overflow-y']) {
+      try {
+        const value = style.getPropertyValue(axis);
+        const priority = style.getPropertyPriority(axis);
+        style.setProperty(axis, 'hidden', priority);
+        state.ui.pageLocks.push({el, axis, value, priority,
+          applied:style.getPropertyValue(axis), appliedPriority:style.getPropertyPriority(axis)});
+      } catch (e) {}
+    }
+  }
   if (state.ui.root) state.ui.root.style.pointerEvents = 'auto';
   state.ui.locked = true;
 }
 
 function unlockPage(state) {
-  const htmlMarked = document.documentElement && document.documentElement.dataset && document.documentElement.dataset.fmpLocked === '1';
-  const bodyMarked = document.body && document.body.dataset && document.body.dataset.fmpLocked === '1';
-  if (!state.ui.locked && !htmlMarked && !bodyMarked) {
-    if (state.ui.root) state.ui.root.style.pointerEvents = 'none';
-    return;
+  for (const entry of state.ui.pageLocks || []) {
+    try {
+      const style = entry.el.style;
+      if (style.getPropertyValue(entry.axis) !== entry.applied ||
+          style.getPropertyPriority(entry.axis) !== entry.appliedPriority) continue;
+      if (entry.value) style.setProperty(entry.axis, entry.value, entry.priority);
+      else style.removeProperty(entry.axis);
+    } catch (e) {}
   }
-  if (htmlMarked) {
-    try { document.documentElement.style.overflow = state.ui.prevOverflow || ''; } catch (e) {}
-    try { delete document.documentElement.dataset.fmpLocked; } catch (e) {}
-  }
-  if (bodyMarked) {
-    try { if (document.body) document.body.style.overflow = state.ui.prevBodyOverflow || ''; } catch (e) {}
-    try { if (document.body) delete document.body.dataset.fmpLocked; } catch (e) {}
-  }
+  state.ui.pageLocks = [];
   if (state.ui.root) state.ui.root.style.pointerEvents = 'none';
   state.ui.locked = false;
 }
@@ -5328,8 +5212,6 @@ function restoreUiState() {
   if (!checkShell()) return;
   if (!state.ui.root || !state.ui.root.isConnected) return;
   if (state.ui.locked) {
-    try { if (document.documentElement) { document.documentElement.style.overflow = 'hidden'; document.documentElement.dataset.fmpLocked = '1'; } } catch (e) {}
-    try { if (document.body) { document.body.style.overflow = 'hidden'; document.body.dataset.fmpLocked = '1'; } } catch (e) {}
     state.ui.root.style.pointerEvents = 'auto';
   } else {
     state.ui.root.style.pointerEvents = 'none';
@@ -8139,6 +8021,11 @@ function renderLightboxItem() {
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;');
     };
+    let fallbackTried = false;
+    let fallbackPending = false;
+    let fallbackFrame = null;
+    const active = () => !videoAborted && isLightboxTokenCurrent(token);
+    const directActive = () => active() && !fallbackTried;
     const fallbackVideoViaSrcdoc = function(url) {
       if (!url) return;
       const frame = state.lb.frame;
@@ -8154,8 +8041,23 @@ function renderLightboxItem() {
       iframe.setAttribute('referrerpolicy', 'no-referrer');
       iframe.setAttribute('allow', 'autoplay; fullscreen; picture-in-picture');
       iframe.addEventListener('load', function() {
-        item.__lbFallbackPending = false;
-        markVideoSuccess();
+        if (!active() || iframe !== fallbackFrame || iframe.parentNode !== frame) return;
+        // Document readiness ends the frame wait, not the media measurement.
+        fallbackPending = false;
+        clearFallbackPendingTimer();
+        videoFailCandidate = null;
+        perfCount('lb.video.fallback.document');
+        hideVideoFailBadge();
+        try {
+          const media = iframe.contentDocument?.querySelector('video');
+          if (!media) return;
+          const onMetadata = function() {
+            if (active() && iframe === fallbackFrame && iframe.parentNode === frame &&
+                iframe.contentDocument === media.ownerDocument && media.readyState >= 1) markVideoSuccess();
+          };
+          media.addEventListener('loadedmetadata', onMetadata, {once:true});
+          onMetadata();
+        } catch (e) {}
       });
       const safeUrl = escapeHtml(url);
       iframe.srcdoc = [
@@ -8171,17 +8073,19 @@ function renderLightboxItem() {
         '<a href="', safeUrl, '" target="_blank" rel="noopener noreferrer" style="position:fixed;bottom:6px;right:8px;color:#9cf;font-size:11px;text-decoration:none;opacity:0.7">Open</a>',
         '</body></html>'
       ].join('');
-      frame.appendChild(iframe);
-      item.__lbFallbackPending = true;
+      fallbackFrame = iframe;
+      fallbackPending = true;
       clearFallbackPendingTimer();
       fallbackPendingTimer = setTimeout(function() {
+        if (!active() || !fallbackPending) return;
         fallbackPendingTimer = 0;
-        item.__lbFallbackPending = false;
+        fallbackPending = false;
         if (!videoSuccess && videoFailCandidate) {
           videoFailCandidate.explicitFinal = true;
           confirmFinalVideoFail();
         }
       }, 1200);
+      frame.appendChild(iframe);
     };
     let videoFailTimer = 0;
     let videoFailCandidate = null;
@@ -8209,7 +8113,7 @@ function renderLightboxItem() {
       state.lb.badge.style.display = 'none';
     };
     const markVideoSuccess = function() {
-      if (!isLightboxTokenCurrent(token)) return;
+      if (!active()) return;
       if (videoSuccess) return;
       videoSuccess = true;
       perfCount('lb.video.success');
@@ -8221,7 +8125,7 @@ function renderLightboxItem() {
       hideVideoFailBadge();
     };
     const showVideoFail = function(info) {
-      if (!isLightboxTokenCurrent(token)) return;
+      if (!active()) return;
       perfCount('lb.video.error');
       state.lb.badge.textContent = 'VIDEO FAIL\n' + info;
       state.lb.badge.title = info;
@@ -8230,7 +8134,7 @@ function renderLightboxItem() {
       state.lb.badge.style.display = 'block';
     };
     const confirmFinalVideoFail = function() {
-      if (!isLightboxTokenCurrent(token)) return;
+      if (!active()) return;
       if (videoSuccess) return;
       if (!videoFailCandidate) return;
       const code = (v.error && typeof v.error.code === 'number') ? v.error.code : 0;
@@ -8238,20 +8142,19 @@ function renderLightboxItem() {
       const ready = typeof v.readyState === 'number' ? v.readyState : 0;
       const hasMediaError = !!v.error;
       const noSource = ready === 0 && net === 3;
-      const fallbackExhausted = !videoFailCandidate.shouldFallback || !item.__lbFallbackPending;
+      const fallbackExhausted = !videoFailCandidate.shouldFallback || !fallbackPending;
       if (!fallbackExhausted) return;
       if (!hasMediaError && !noSource && !videoFailCandidate.explicitFinal) return;
       showVideoFail(videoFailCandidate.info);
     };
     const scheduleFinalVideoFail = function(reason) {
-      if (!isLightboxTokenCurrent(token)) return;
+      if (!directActive()) return;
       const code = (v.error && typeof v.error.code === 'number') ? v.error.code : 0;
       const net = typeof v.networkState === 'number' ? v.networkState : 0;
       const ready = typeof v.readyState === 'number' ? v.readyState : 0;
       const extra = ' code=' + code + ' net=' + net + ' ready=' + ready;
       const info = host + ' / ' + (reason || 'unknown') + extra;
       const shouldFallback = host === 'video.twimg.com'
-        && !item.__lbFallbackTried
         && (reason === 'src-not-supported' || (code === 4 && net === 3 && ready === 0));
       videoFailCandidate = {
         info: info,
@@ -8262,8 +8165,11 @@ function renderLightboxItem() {
         state.log.push('warn', 'lb video error: ' + info + ' url=' + (item.url || ''));
       }
       if (shouldFallback) {
-        item.__lbFallbackTried = true;
+        fallbackTried = true;
+        clearVideoFailTimer();
+        clearNoSourceTimer();
         fallbackVideoViaSrcdoc(item.url);
+        return;
       }
       clearVideoFailTimer();
       videoFailTimer = setTimeout(function() {
@@ -8276,8 +8182,11 @@ function renderLightboxItem() {
         clearVideoFailTimer();
         clearNoSourceTimer();
         clearFallbackPendingTimer();
+        if (videoAborted) return;
         videoAborted = true;
-        videoSuccess = true;
+        fallbackPending = false;
+        if (fallbackFrame?.parentNode === state.lb.frame) fallbackFrame.remove();
+        fallbackFrame = null;
         videoFailCandidate = null;
         try { v.pause(); } catch (e) {}
         try { v.removeAttribute('src'); v.load(); } catch (e) {}
@@ -8296,7 +8205,7 @@ function renderLightboxItem() {
     });
     ['loadedmetadata', 'loadeddata', 'canplay', 'playing'].forEach(function(evt) {
       v.addEventListener(evt, function() {
-        markVideoSuccess();
+        if (directActive()) markVideoSuccess();
       });
     });
     if (item.poster) v.poster = item.poster;
@@ -8304,7 +8213,7 @@ function renderLightboxItem() {
     perfCount('lb.video.start');
     perfMarkOnce('lb.firstStart');
     requestAnimationFrame(function() {
-      if (videoAborted || !isLightboxTokenCurrent(token)) return;
+      if (!directActive()) return;
       v.src = item.url;
       try { v.load(); } catch (e) {}
       clearNoSourceTimer();
@@ -8316,7 +8225,7 @@ function renderLightboxItem() {
       }, 1200);
     });
     if (!item.poster) {
-      renderVideoPoster(v, item, token);
+      renderVideoPoster(v, item, directActive);
     }
   } else if (item.kind === 'embed') {
     const token = lbToken;
@@ -8383,6 +8292,8 @@ function renderLightboxItem() {
     let retries = 0;
     let done = false;
     let timer = 0;
+    let retryTimer = 0;
+    let generation = 0;
     let overlayShowTimer = 0;
     const src = getDisplayUrl(item);
     const token = lbToken;
@@ -8425,8 +8336,12 @@ function renderLightboxItem() {
     const ctx = {
       token: token,
       aborted: false,
+      ownsDeadline: true,
       abort: function(reason) {
         ctx.aborted = true;
+        generation++;
+        clearTimeout(retryTimer);
+        if (ctx.cancelDecode) ctx.cancelDecode();
         clearOverlayShowTimer();
         if (timer) {
           clearTimeout(timer);
@@ -8444,6 +8359,10 @@ function renderLightboxItem() {
     const finish = function() {
       if (done) return;
       done = true;
+      generation++;
+      clearTimeout(retryTimer);
+      if (ctx.cancelDecode) ctx.cancelDecode();
+      img.onload = img.onerror = null;
       clearOverlayShowTimer();
       if (timer) clearTimeout(timer);
       if (state.lb.__token === token) {
@@ -8484,21 +8403,26 @@ function renderLightboxItem() {
       if (state.lb.__token !== token) return;
       hideLbOverlay();
       perfCount('lb.image.error');
+      img.removeAttribute('src');
       state.lb.badge.textContent = 'LOAD FAIL';
       state.lb.badge.style.display = 'block';
       markLbProgress(token);
       finish();
     };
     const scheduleRetry = function() {
-      if (ctx.aborted) return;
+      if (ctx.aborted || done) return;
+      generation++;
+      clearTimeout(timer);
+      clearTimeout(retryTimer);
+      if (ctx.cancelDecode) ctx.cancelDecode();
       clearOverlayShowTimer();
       markLbProgress(token);
       retries += 1;
       img.onload = null;
       img.onerror = null;
       img.src = BLANK_GIF;
-      setTimeout(function() {
-        if (done) return;
+      retryTimer = setTimeout(function() {
+        if (done || ctx.aborted) return;
         attempt();
       }, state.cfg.thumbRetryDelayMs || 0);
     };
@@ -8516,13 +8440,14 @@ function renderLightboxItem() {
       scheduleOverlayShowLb(120);
       markLbProgress(token);
       const targetSrc = src;
+      const attemptGeneration = ++generation;
       img.onload = function() {
-        if (done) return;
+        if (done || generation !== attemptGeneration) return;
         if (state.lb.__token !== token) return;
         if (ctx.aborted) return;
         if (!isSameLoadedSrc((img.currentSrc || img.src), targetSrc)) return;
-        decodeWithTimeout(img, state.cfg.decodeTimeoutMsLb || 0).then(function() {
-          if (done) return;
+        decodeWithTimeout(img, state.cfg.decodeTimeoutMsLb || 0, ctx).then(function() {
+          if (done || generation !== attemptGeneration) return;
           if (state.lb.__token !== token) return;
           if (ctx.aborted) return;
           if (!isSameLoadedSrc((img.currentSrc || img.src), targetSrc)) return;
@@ -8543,7 +8468,7 @@ function renderLightboxItem() {
         });
       };
       img.onerror = function() {
-        if (done) return;
+        if (done || generation !== attemptGeneration) return;
         if (state.lb.__token !== token) return;
         if (ctx.aborted) return;
         if (timer) clearTimeout(timer);
@@ -8555,7 +8480,7 @@ function renderLightboxItem() {
         }
       };
       timer = setTimeout(function() {
-        if (done) return;
+        if (done || generation !== attemptGeneration) return;
         if (state.lb.__token !== token) return;
         if (ctx.aborted) return;
         markLbProgress(token);
@@ -8595,13 +8520,10 @@ function captureSmallVideoFrame(video) {
   } catch (e) { videoPreviewFrameCache.set(video, {src:src,data:''}); return ''; }
 }
 
-function renderVideoPoster(video, item, token) {
+function renderVideoPoster(video, item, isCurrent) {
   const canvas = document.createElement('canvas');
   const badge = state.lb.badge;
   let done = false;
-  const isCurrent = function() {
-    return !token || isLightboxTokenCurrent(token);
-  };
   const fail = function() {
     if (!isCurrent()) return;
     if (done) return;
@@ -8653,7 +8575,7 @@ function renderVideoPoster(video, item, token) {
     }
   };
   video.addEventListener('loadeddata', function() {
-    setTimeout(grab, 50);
+    if (isCurrent()) setTimeout(grab, 50);
   });
   video.addEventListener('error', fail);
   setTimeout(fail, 1200);
@@ -10177,7 +10099,7 @@ function tickWatchdog() {
     }
   }
 
-  if (state.lb && state.lb.open && state.lb.__loading) {
+  if (state.lb && state.lb.open && state.lb.__loading && !(state.lb.__ctx && state.lb.__ctx.ownsDeadline)) {
     const stallMs = state.cfg.wdStallMsLb || 0;
     const last = state.wd.lbLastProgressAt || 0;
     if (stallMs && last && (now - last > stallMs)) {
@@ -10424,6 +10346,7 @@ function setupMutationObserver() {
     }
     return true;
   };
+  const mediaDescendants='img,picture,source,video,a,iframe,blockquote,'+VIDEO_PLACEHOLDERS;
   const findReasonFromNode = function(node) {
     if (!node || node.nodeType !== 1) return '';
     if (isSelfMutationNode(node)) return '';
@@ -10431,7 +10354,7 @@ function setupMutationObserver() {
     if (direct) return direct;
     if (!node.querySelector || !node.childElementCount) return '';
     try {
-      const hit = node.querySelector('img,picture,source,video,a,iframe,blockquote,'+VIDEO_PLACEHOLDERS);
+      const hit = node.querySelector(mediaDescendants);
       if (hit && hit.tagName) return reasonFromTag(hit.tagName,hit) || 'added-child';
     } catch (e) {}
     return '';
@@ -10513,7 +10436,7 @@ function setupMutationObserver() {
           const name = m.attributeName || '';
           const t = m.target;
           if (t && t.nodeType === 1) {
-            const tr = reasonFromTag(t.tagName,t) || (/^(class|style|hidden|aria-hidden|open)$/.test(name) && t.querySelector && (t.querySelector('img,'+VIDEO_PLACEHOLDERS) || t.querySelector('a[href]')) ? 'attr-media-ancestor' : '');
+            const tr = reasonFromTag(t.tagName,t) || (/^(class|style|hidden|aria-hidden|open)$/.test(name) && t.querySelector && t.querySelector(mediaDescendants) ? 'attr-media-ancestor' : '');
             if (tr && name) {
               relevantCount += 1;
               if (!reason) reason = 'attr-' + name;
@@ -10570,6 +10493,7 @@ async function main() {
     initCfg();
     perfMarkOnce('run.start');
     initLogger();
+    if (state.log.legacyLock) state.log.push('warn', 'possible legacy lock (original unknown; preserved): ' + state.log.legacyLock);
     state.log.push('boot', 'href=' + state.env.href + ' host=' + state.env.host + ' ua=' + state.env.ua);
     state.log.push('device', 'iphone=' + state.env.isIPhone + ' ipad=' + state.env.isIPad);
     createShell();
@@ -10585,6 +10509,7 @@ async function main() {
         requestAnimationFrame(function() { waitForUiLock(tries + 1); });
       }
     })(0);
+    if (state.ending || state.ui.disposed || !ownsRun()) return;
     watchShell();
 
     publishDebugGlobals();
@@ -10680,7 +10605,7 @@ C) .grid がスクロールで安定して動作する（flex潰れなし）
 19) poster無しの動画でもLightboxで再生できる（サムネ生成が失敗しても再生優先）
 20) UI表示直後でも「ログコピー」が必ず反応する
 21) iPadでパネルが出ない場合でもスクロールが殺されない（800ms後に復旧）
-22) “ロック残り”があっても再実行で必ず復旧する
+22) 再実行時は有効な台帳と適用値が一致する軸を復元。台帳なしの旧marker＋hiddenは所有不明のため診断のみ
 23) iPhoneのLB操作ボタン群が左寄せになり左手で押しやすい
 24) iPadでUI内部が描画されていない場合、スクロールもタップも奪わない（pointer-events段階制御）
 25) 800ms失敗時はUIが撤去され、元ページが完全に操作可能
