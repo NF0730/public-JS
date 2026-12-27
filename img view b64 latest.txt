@@ -1,4 +1,4 @@
-javascript:(function(){
+javascript:(function launchImgView(){
 'use strict';
 
 /* design:
@@ -12,7 +12,7 @@ javascript:(function(){
  * dormant acquisition paths, Safari fallbacks and acceptance tests.
  */
 const SCRIPT_NAME = 'img view b64';
-const SCRIPT_REV = '4.00.00-beta.20';
+const SCRIPT_REV = '4.00.00-beta.22';
 const IMAGE_ATTR={width:'width',height:'height',sizes:'sizes',original:'data-original',lazy:'data-lazy',data:'data-src',set:'srcset',lazySet:'data-srcset',src:'src'};
 const SOURCE_ATTR={sizes:IMAGE_ATTR.sizes,type:'type',media:'media',set:IMAGE_ATTR.set,lazySet:IMAGE_ATTR.lazySet,src:IMAGE_ATTR.src};
 const BLANK_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
@@ -1875,7 +1875,7 @@ function updateChipUI(precomputedCounts) {
     const key = btn.getAttribute('data-filter') || 'ALL';
     const label = (btn.dataset.baseLabel || key) + ' ' + (counts[key] || 0);
     setPressed(btn, key === f);
-    setTextIfChanged(btn, label);
+    setTextIfChanged(btn, label.replace(' ', '\n'));
     setAttrIfChanged(btn, 'aria-label', label);
   });
   const boostBtn = state.ui.boostChip || state.ui.filterBar.querySelector('[data-action="boost-crawl"]');
@@ -5290,6 +5290,40 @@ function createShell() {
     /* Yield the decorative mask before a two-line enlarged label. */
     :where(.fmp-css-scope) .panel .bottom-dock .btn::before {flex:none;height:clamp(0px, 160px - 10em, 19px);}
 
+    /* A single line of status; preserve notices and transient messages. */
+    :where(.fmp-css-scope) .panel {--fmp-accent:#2166ae;container-type:inline-size;}
+    :where(.fmp-css-scope) .panel .title {font-size:16px;}
+    :where(.fmp-css-scope) .summary {font-size:12px;color:var(--fmp-text-muted);font-variant-numeric:tabular-nums;}
+    :where(.fmp-css-scope) .panel:not(.menu-open) .readout > :is(.info:not([role]),.progress),
+    :where(.fmp-css-scope) .panel.menu-open .summary {display:none;}
+    :where(.fmp-css-scope) .panel .bottom-dock .btn {font-size:12px;}
+    :where(.fmp-css-scope) .bottom-dock .restart::before {display:none;}
+    :where(.fmp-css-scope) .panel:not(.menu-open) .chips .chip {padding-inline:3px;font-size:12px;white-space:nowrap;}
+    :where(.fmp-css-scope) .panel:not(.menu-open) .chips {gap:2px;}
+    :where(.fmp-css-scope) .panel :is(button,a):focus-visible {outline:2px solid currentColor;outline-offset:-3px;}
+    @container (max-width:340px) {
+      :where(.fmp-css-scope) .panel:not(.menu-open) .chips .chip {white-space:pre-line;line-height:1.2;}
+    }
+    @container (min-width:600px) {
+      :where(.fmp-css-scope) .panel:not(.menu-open) .dock-area {
+        display:flex;flex-flow:row nowrap;align-items:center;justify-content:center;gap:8px;
+      }
+      :where(.fmp-css-scope) .panel:not(.menu-open) .dock-area .chips {order:0;width:auto;flex:0 1 auto;max-height:20vh;gap:4px;}
+      :where(.fmp-css-scope) .panel:not(.menu-open) .dock-area .bottom-dock {order:1;width:clamp(284px,44cqw,370px);max-height:max(56px,21vh);}
+    }
+    /* Two baselines beside a full-size source link. Scores remain in image details. */
+    :where(.fmp-css-scope) .grid .card.justified-photo[data-kind=img] .meta {
+      padding:0 2px 0 5px;grid-template-rows:repeat(2,minmax(22px,auto));gap:0;
+    }
+    :where(.fmp-css-scope) .grid .card.justified-photo[data-kind=img] .meta .open {grid-row:1 / 3;font-size:16px;}
+    :where(.fmp-css-scope) .grid .card.justified-photo[data-kind=img] .meta :is(div,.chip-page) {
+      grid-column:1;padding:0;border:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px;line-height:1.4;
+    }
+    :where(.fmp-css-scope) .grid .card.justified-photo[data-kind=img] .meta .chip-page {align-self:end;}
+    :where(.fmp-css-scope) .grid .card.justified-photo[data-kind=img] .meta div {align-self:start;}
+    :where(.fmp-css-scope) .grid .card.justified-photo.page-only[data-kind=img] .meta div {display:none;}
+    :where(.fmp-css-scope) .grid .card.justified-photo.page-only[data-kind=img] .meta .chip-page {grid-row:1 / 3;align-self:center;}
+    :where(.fmp-css-scope) .lb .lb-info-panel {max-height:35vh;overflow:auto;left:max(12px,env(safe-area-inset-left));}
   `;
   const wrap = document.createElement('div');
   wrap.className = 'wrap fmp-css-scope';
@@ -5338,7 +5372,7 @@ function createShell() {
     filterBar.appendChild(chip);
     filterButtons.push(chip);
   });
-  const densityChip = mkBtn('一覧：標準', 'chip');
+  const densityChip = mkBtn('標準', 'chip');
   densityChip.setAttribute('data-action', 'density');
   densityChip.setAttribute('aria-label', '一覧の表示密度：標準。押すと変更');
   filterBar.insertBefore(densityChip, filterButtons[4]);
@@ -5409,7 +5443,10 @@ function createShell() {
   const dockArea = document.createElement('div');
   dockArea.className = 'dock-area';
   dockArea.append(filterBar,btns);
-  readout.append(info, progress);
+  const summary = document.createElement('div');
+  summary.className = 'summary';
+  state.ui.summary = summary;
+  readout.append(summary, info, progress);
   panel.appendChild(grid);
   filterBar.prepend(management);
   panel.appendChild(dockArea);
@@ -5500,7 +5537,13 @@ function createShell() {
   });
   bindUiTap(stopBtn, function(ev) {
     ev.preventDefault();
+    // Abort is terminal. Restart via the same generation barrier as a new invocation.
+    if (state.ui.disposed || !ownsRun()) return;
+    if (state.abort.reason === 'user') return launchImgView();
     abortAll('user');
+    stopBtn.textContent = '最初から再開';
+    stopBtn.classList.remove('danger');
+    stopBtn.classList.add('restart');
   });
   bindUiTap(logBtn, function(ev) {
     ev.preventDefault();
@@ -5568,7 +5611,7 @@ function setGridDensity(mode) {
   if (!Object.prototype.hasOwnProperty.call(labels, mode) || state.ui.density === mode) return;
   state.ui.density = mode;
   setAttrIfChanged(state.ui.grid, 'data-density', mode);
-  setTextIfChanged(state.ui.densityChip, '一覧：' + labels[mode]);
+  setTextIfChanged(state.ui.densityChip, labels[mode]);
   setAttrIfChanged(state.ui.densityChip, 'aria-label', '一覧の表示密度：' + labels[mode] + '。押すと変更');
   vgSchedule();
   // IO handles layout changes. Only the non-IO fallback needs a rescan.
@@ -6178,7 +6221,7 @@ function applyThumbMetrics(item, img, card, live=()=>true) {
       item.__noiseReason = isNoise ? (noiseReason || 'noise') : '';
       if (card) {
         const dim = card.querySelector('.meta div');
-        if (dim) dim.textContent = formatItemMetaText(item);
+        if (dim) dim.textContent = formatItemMetaText(item, true);
       }
       if (
         prevAutoHidden !== !!item.__autoHidden ||
@@ -6252,9 +6295,13 @@ function getThumbMaxConcurrent() {
     // While only a prefix is known, throttle conservatively by candidate
     // count; never bootstrap a large page at the small-page rate.
     const count = thumbPageSize();
-    // A lone slow head must not serialize the rest of the screen. Allow
-    // a second visible request only, never a second speculative request.
-    if (count >= 320) max = Math.min(max,thumbPriorityQueueLength()?2:1);
+    // Keep the scroll budget for visible gaps for at most two typical
+    // fetches after an extended lead. The pump still forbids concurrent
+    // speculation on large pages. No change to initial head throttling.
+    if (count >= 320) {
+      const visibleMax=performance.now()<state.thumb.settleUntil ? 3 : 2;
+      max=Math.min(max,thumbPriorityQueueLength()?visibleMax:1);
+    }
     else if (count >= 180) max = Math.min(max, 2);
     return max;
   }
@@ -6968,6 +7015,7 @@ function startThumbLoad(item) {
     const actual=img;
     const valid=()=>ctx.valid() && ctx.challenge===actual && img===actual && isSameLoadedSrc(actual.src,targetSrc);
     if(!upgrade)scheduleOverlayShow(item,card,delay);
+    const dispatched=performance.now();
     img.onload = function() {
       if (done || seq!==generation) return;
       if(!valid())return ctx.abort('invalidated');
@@ -6978,6 +7026,11 @@ function startThumbLoad(item) {
       if (!isSameLoadedSrc((img.currentSrc || img.src), targetSrc)) return;
       if (previewOnly && /https:\/\/i\.ytimg\.com\/vi\/[^/]+\/(?:maxresdefault|sddefault|hqdefault|mqdefault)\.jpg/i.test(baseSrc) &&
           img.naturalWidth <= 120 && img.naturalHeight <= 90 && scheduleNextCandidate()) return;
+      // Successful image attempts only; bound the influence of outliers.
+      if(!upgrade && !previewOnly){
+        const ms=Math.min(400,performance.now()-dispatched);
+        slot.travelMs=slot.travelMs==null?ms:.8*slot.travelMs+.2*ms;
+      }
       const show = function() {
         if (done || seq!==generation) return;
         if(!valid())return ctx.abort('invalidated');
@@ -7285,7 +7338,7 @@ function vgPlan(list,width,target,masonry){
   const gap=8, boxes=[], positions=new Map();
   const cols=Math.max(1,Math.floor((width+gap)/(Math.max(112,target)+gap)));
   function add(it,x,w,ph,start){
-    const h=ph+(w<156?68:50)+(it.kind==='embed'?44:0);
+    const h=ph+(it.kind==='img'?46:(w<156?68:50))+(it.kind==='embed'?44:0);
     positions.set(it,boxes.length);
     boxes.push({it,x,w,ph,h:Math.ceil(h),start,ratio:vgRatio(it)});
   }
@@ -7395,9 +7448,31 @@ function vgLayout(jump){
   const clamp=y=>Math.max(0,Math.min(y,vg.extent+10-height));
   const desired=()=>clamp(ref?ref.y+(target?(ref.h-height)/2:Math.max(1-height,Math.min(offset,ref.h-1))):logicalTop);
   const busy=vg.touches.size || (!target && state.thumb.pausedByScroll);
+  const moving=state.thumb.pausedByScroll,dy=top-vg.lastTop;
+  const fast=moving && Math.abs(dy)>height*.045;
+  // Extra lead only when predicted travel during a fetch exceeds the
+  // normal window. Ignore measurement-only passes; smooth frame jitter
+  // and use hysteresis to avoid detaching the edge mid-request.
+  if(!moving || !height){vg.speed=vg.leadDir=vg.motionAt=0;}
+  else if(dy){
+    const now=performance.now(),dt=now-vg.motionAt;
+    vg.motionAt=now;
+    if(!fast){vg.speed=vg.leadDir=0;}
+    else if(dt>0 && dt<80){
+      const speed=Math.abs(dy)/dt;
+      vg.speed=vg.speed ? .8*vg.speed+.2*speed:speed;
+      const travel=vg.speed*(state.thumb.travelMs||0);
+      vg.leadDir=travel>height*(vg.leadDir ? .68:.8)?Math.sign(dy):0;
+    }else vg.speed=vg.leadDir=0;
+  }
+  const extended=fast && !!vg.leadDir;
+  if(extended)state.thumb.settleUntil=performance.now()+Math.min(500,2*state.thumb.travelMs);
   const margin=Math.max(getAdaptiveThumbRootMarginPx(),getThumbIoRootMarginPx(),height*.65);
+  const lead=height*(vg.leadDir?1.1:.65);
+  const before=vg.leadDir<0?Math.max(margin,lead):margin;
+  const after=vg.leadDir>0?Math.max(margin,lead):margin;
   const active=new Set(),fresh=[];
-  function include(y){vgRange(vg.boxes,y-margin,y+height+margin,i=>active.add(i));}
+  function include(y){vgRange(vg.boxes,y-before,y+height+after,i=>active.add(i));}
   include(desired());
   for(const it of vg.mounted){
     const i=vg.positions.get(it);
@@ -7414,6 +7489,7 @@ function vgLayout(jump){
     if(!card){it.__mount=++vg.serial;card=createCard(it);vg.mounted.add(it);fresh.push(card);}
     card.classList.remove('is-hidden');card.style.display='';
     card.classList.add('justified-photo');card.classList.toggle('narrow-photo',b.w<156);
+    card.classList.toggle('page-only',b.w<104);
     card.style.width=b.w+'px';card.style.setProperty('--justified-height',b.ph+'px');
     if(!card.isConnected || (card.nextElementSibling!==next && !vgPinned(card)))g.insertBefore(card,next);
     next=card;
@@ -7438,7 +7514,6 @@ function vgLayout(jump){
     s.left=b.x+'px';s.top=(b.y-vg.delta)+'px';
   }
   if(!busy && Math.abs(goal-g.scrollTop)>.5)g.scrollTop=goal;
-  const dy=top-vg.lastTop;
   vg.lastTop=g.scrollTop;vg.anchorId=ref?.it.id;
   fresh.reverse();
   for(const card of fresh){vg.ro?.observe(card);observeThumbCard(card);}
@@ -7446,18 +7521,18 @@ function vgLayout(jump){
   // The measured viewport is available now. Do not wait for IO and a
   // second frame to dispatch its requests. Keep IO for speculative loads.
   const rect=g.getBoundingClientRect(),ranked=[];
-  const moving=state.thumb.pausedByScroll;
-  // Prefer the entering edge at speed, not cards about to leave. At
-  // walking pace fill visible holes first, then at most half a screen.
-  const fast=Math.abs(dy)>height*.045;
+  // Rank anew on each movement (including reversal); favor longer
+  // residence near the arrival edge. At walking pace fill holes first.
   for(const i of indices){
     const it=vg.boxes[i].it,r=it.card.getBoundingClientRect();
     it.__thumbInView=+(r.bottom>rect.top && r.top<rect.bottom);
     const distance=dy<0?rect.top-r.bottom:r.top-rect.bottom;
-    const ahead=moving && dy && distance>=0 && distance<height*.5;
+    const ahead=moving && dy && distance>=0 && distance<(fast?lead:height*.5);
     if((it.__thumbInView || ahead) && !it.__listUpgradePreview)thumbEnqueue(it,!!it.__thumbInView);
     if(moving && (it.__thumbInView || ahead) && state.thumb.queued.has(it.id)){
-      const score=fast?Math.abs(distance-height*.25):ahead?height+distance:Math.abs((r.top+r.bottom-rect.top-rect.bottom)/2);
+      const score=extended ? Math.abs(distance-height*.96)-.35*Math.min(r.height,height*.5)
+        : fast ? Math.abs(distance-height*.55)
+        : ahead?height+distance:Math.abs((r.top+r.bottom-rect.top-rect.bottom)/2);
       ranked.push({it,score});
     }
   }
@@ -7613,7 +7688,7 @@ function createCard(item) {
   page.className = 'chip-page';
   page.textContent = item.pageLabel || 'P1';
   const dim = document.createElement('div');
-  dim.textContent = formatItemMetaText(item);
+  dim.textContent = formatItemMetaText(item, true);
   if (item.kind === 'embed') {
     const inlineBtn = document.createElement('button');
     inlineBtn.className = 'inline';
@@ -7629,6 +7704,7 @@ function createCard(item) {
   const open = document.createElement('a');
   open.className = 'open';
   open.textContent = '↗';
+  open.setAttribute('aria-label','元リンクを開く');
   if (isXPost(item)) open.setAttribute('aria-label','元のX投稿を開く');
   open.href = allowOpen(item.openUrl) ? item.openUrl : item.url;
   listen(open,'click', function(ev) {
@@ -7877,7 +7953,7 @@ function updateCard(item) {
   const page = item.card.querySelector('.chip-page');
   if (page) page.textContent = item.pageLabel || 'P1';
   const dim = item.card.querySelector('.meta div');
-  if (dim) dim.textContent = formatItemMetaText(item);
+  if (dim) dim.textContent = formatItemMetaText(item, true);
   const open = item.card.querySelector('a.open');
   if (open) open.href = allowOpen(item.openUrl) ? item.openUrl : item.url;
   updateDupBadge(item);
@@ -7943,7 +8019,8 @@ function formatLightboxInfo(item) {
   if (item.pageLabel) lines.push(item.pageLabel);
   if (kind) lines.push(kind);
   if (isXPost(item)) lines.push(item.previewText ? '掲載ページの抜粋：'+item.previewText : '本文未取得');
-  if (item.width && item.height) lines.push(item.width + ' × ' + item.height);
+  if (item.kind === 'img') lines.push(formatItemMetaText(item));
+  else if (item.width && item.height) lines.push(item.width + ' × ' + item.height);
   if (host) lines.push(host);
   if ((item.dupCount || 1) > 1) lines.push('dup ×' + item.dupCount);
   return lines.join('\n');
@@ -9990,13 +10067,14 @@ function getHideReasonShort(code) {
   return code;
 }
 
-function formatItemMetaText(item) {
+function formatItemMetaText(item, compact) {
   if (item && isXPost(item)) return item.previewUrls.length ? (item.previewText || '本文未取得') : getEmbedDetailLines(item)[0];
   let base = (item && item.width && item.height) ? (item.width + '×' + item.height) : ((item && item.kind) ? item.kind.toUpperCase() : '');
   if (item && item.kind === 'embed') {
     const embedLabel = getEmbedMetaLabel(item);
     if (embedLabel) base = embedLabel;
   }
+  if (compact && item?.kind === 'img') return base;
   const parts = [];
   if (item && typeof item.__thumbScore === 'number' && item.__thumbScore > 0) {
     parts.push('TS' + Math.round(item.__thumbScore));
@@ -10159,6 +10237,8 @@ function updateInfo() {
     const visible = stats.visible;
     const reasonText = formatHideReasonCounts(stats.counts, 4);
     const warning = state.crawl.admission ? `通信受付制限あり (${state.crawl.admission}) / ` : '';
+    const scope = state.ui.filterButtons.find(b=>b.dataset.filter===state.filter.key && b.closest('.secondary-filters'));
+    setTextIfChanged(state.ui.summary, `${scope ? scope.dataset.baseLabel + ' ・ ' : ''}${visible} / ${state.items.list.length}${state.items.errorCount ? ' ・ エラー ' + state.items.errorCount : ''}${warning ? ' ・ 通信制限' : ''}`);
     const text = `${warning}表示 ${visible} / 全体 ${state.items.list.length} / エラー ${state.items.errorCount}${reasonText ? ' / 非表示 ' + reasonText : ''}`;
     state.ui.infoPendingText = '';
     if (text !== state.ui.info.textContent) {
@@ -10229,6 +10309,7 @@ function setInfoTemp(message, ms) {
   }
   state.ui.infoPendingText = '';
   if (state.ui.infoTimer) clearTimeout(state.ui.infoTimer);
+  state.ui.summary.textContent = message;
   state.ui.info.textContent = message;
   state.ui.infoTimer = setTimeout(function() {
     state.ui.infoTimer = 0;
