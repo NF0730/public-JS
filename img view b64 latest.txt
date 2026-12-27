@@ -12,7 +12,7 @@ javascript:(function(){
  * dormant acquisition paths, Safari fallbacks and acceptance tests.
  */
 const SCRIPT_NAME = 'img view b64';
-const SCRIPT_REV = '4.00.00-beta.17';
+const SCRIPT_REV = '4.00.00-beta.18';
 const IMAGE_ATTR={width:'width',height:'height',sizes:'sizes',original:'data-original',lazy:'data-lazy',data:'data-src',set:'srcset',lazySet:'data-srcset',src:'src'};
 const SOURCE_ATTR={sizes:IMAGE_ATTR.sizes,type:'type',media:'media',set:IMAGE_ATTR.set,lazySet:IMAGE_ATTR.lazySet,src:IMAGE_ATTR.src};
 const BLANK_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
@@ -3049,7 +3049,7 @@ function extractFromDocument(doc, source, baseUrl, viewerRoot) {
     const mediaHintType = (!embedFromHref && (hrefIsDirectMedia || textIsDirectMedia) && textEmbed && textEmbed.type === 'INSTA') ? 'INSTA' : '';
     const embed = embedFromHref || embedFromText;
     if (embed) {
-      const previewText = getEmbedPreviewTextFromElement(a, [abs.abs, embed.openUrl || '', embed.url || '', textAbs ? textAbs.abs : '']);
+      const previewText = embed.type==='X' ? '' : getEmbedPreviewTextFromElement(a, [abs.abs, embed.openUrl || '', embed.url || '', textAbs ? textAbs.abs : '']);
       // A shared redirect href is not the identity of distinct text posts.
       const postUrl=embedFromText ? (textPostUrl || textAbs.abs) : (hrefPost ? concreteHref : abs.abs);
       items.push(makeOrderedItem('embed', postUrl, {
@@ -3126,7 +3126,7 @@ function extractFromDocument(doc, source, baseUrl, viewerRoot) {
     if (!info) return;
     const scope = scopeInfo.scope;
     const origHidden = isOriginallyHidden(fr.tagName === 'SCRIPT' ? fr.parentElement : fr, hiddenCache);
-    const previewText = getEmbedPreviewTextFromElement(fr, [abs.abs, info.openUrl || '', info.embedUrl || '']);
+    const previewText = info.type==='X' ? '' : getEmbedPreviewTextFromElement(fr, [abs.abs, info.openUrl || '', info.embedUrl || '']);
     items.push(makeOrderedItem('embed', info.openUrl, {
       width: 0,
       height: 0,
@@ -3377,6 +3377,70 @@ async function collectInitial() {
 }
 
 /* [08] dedup/groupBest */
+// X is a post destination, not a promise that the widget contains video.
+function isXPost(item) { return item.kind==='embed' && item.embedType==='X'; }
+function showPlayMark(item) {
+  return item.kind==='video' || (item.kind==='embed' && !isXPost(item));
+}
+
+// Never infer authorship from the URL path, caption, frame title or nearby links.
+// Bind a fallback snapshot to its own direct permalink. Recycled nodes are
+// ambiguous; don't carry either the body or a stale poster to another ID.
+const xBindings=new WeakMap();
+function xBinding(node,id) {
+  let entry=xBindings.get(node);
+  if (!entry) { entry={id}; xBindings.set(node,entry); }
+  return entry.id===id ? entry : null;
+}
+function readXPost(item,el,id,refresh=false) {
+  if (!el || !xBinding(el,id)) { item.previewUrls=[]; return; }
+  const q=el.parentElement;
+  if (el.tagName!=='A' || !q || !q.matches('blockquote.twitter-tweet')) return;
+  if (!refresh && state.mo.obs && q.ownerDocument===document && q.isConnected)
+    state.mo.obs.observe(q,{subtree:true,characterData:true});
+  const href=el.getAttribute('href') || '';
+  if (!/^https?:\/\/(?:(?:www|mobile)\.)?(?:x|twitter)\.com\/(?:i\/web|\w+)\/status\/\d+\/?(?:[?#]|$)/i.test(href) ||
+      extractXStatusInfo(href)?.id!==id) return;
+  const binding=xBinding(q,id);
+  if (!binding || q.lastElementChild!==el || q.querySelectorAll(':scope > a[href]').length!==1) return;
+  const p=q.firstElementChild;
+  if (!p || p.tagName!=='P' || !xBinding(p,id) || q.querySelectorAll(':scope > p').length!==1 ||
+      p.matches('[hidden],[aria-hidden="true"]') ||
+      p.querySelector(':not(a,br,span,strong,em,b,i),[hidden],[aria-hidden="true"],[data-testid],[cite]')) return;
+  // Keep line boundaries as spaces. Only plain text crosses into the UI.
+  let text='';
+  const walker=p.ownerDocument.createTreeWalker(p,5);
+  while (walker.nextNode() && text.length<512) {
+    const n=walker.currentNode;
+    if (n.nodeType===3) text+=n.data.slice(0,513-text.length);
+    else if (n.tagName==='BR') text+=' ';
+  }
+  item.previewText=compactPreviewText(text.replace(/[\u202a-\u202e\u2066-\u2069]/g,''),144).replace(/[\ud800-\udbff](?=…$)/,'');
+  if (item.previewText || refresh) item.xBodySource=binding;
+}
+
+// Text edits aren't new media sightings. Do not rerun extraction, disturb
+// preview ownership, increment dupCount or create a widget to refresh text.
+function refreshXBody(q) {
+  const binding=xBindings.get(q);
+  if (!binding || !q.isConnected) return;
+  const item=state.groupBest.get('provider:X:'+binding.id);
+  if (!item || (item.xBodySource && item.xBodySource!==binding)) return;
+  const el=q.lastElementChild;
+  if (!el || xBindings.get(el)?.id!==binding.id) return;
+  const next={};
+  readXPost(next,el,binding.id,true);
+  if (!next.xBodySource || item.previewText===next.previewText) return;
+  item.xBodySource=binding;
+  item.previewText=next.previewText;
+  if (item.card) {
+    renderEmbedPlaceholder(item.card.querySelector('.thumb .ph'),item);
+    setTextIfChanged(item.card.querySelector('.meta div'),formatItemMetaText(item));
+    vgSchedule();
+  }
+  if (state.lb.open && state.lb.currentId===item.id) updateLightboxChrome();
+}
+
 function collectDeclaredPreviewUrls(el, base) {
   if (!el || !el.getAttribute) return [];
   const out = [];
@@ -3472,6 +3536,7 @@ function makeItem(kind, url, meta, baseUrl) {
   // and the replacement widget resolve to the same decimal ID (not a Number).
   const tweet = kind==='embed' && item.embedType==='X' &&
     /^https:\/\/platform\.twitter\.com\/embed\/Tweet\.html\?id=(\d+)$/.exec(item.embedUrl);
+  if (tweet) readXPost(item,meta.el,tweet[1]);
   item.dedupKey = tweet ? 'provider:X:'+tweet[1] : imgurIdentity ? imgurIdentity.openUrl :
     (extraIdentity ? 'provider:'+extraIdentity.type+':'+extraIdentity.identity :
     canonicalMediaKey(media ? (declaredDirect ? declaredDirect.url : (directImgur ? concrete : (meta.identityUrl || concrete))) : item.abs, kind));
@@ -3724,6 +3789,19 @@ function adoptItem(item) {
   }
   if (existing) {
     keepEarlierMediaOrder(existing,item);
+    // Keep the first identified body across iframe replacement and score
+    // changes. A later edit from that same fallback can refresh it.
+    let xBodyChanged=false;
+    if (isXPost(existing) && isXPost(item)) {
+      if (item.xBodySource && (!existing.xBodySource || item.xBodySource===existing.xBodySource)) {
+        xBodyChanged=existing.previewText!==item.previewText;
+        existing.previewText=item.previewText;
+        existing.xBodySource=item.xBodySource;
+      } else if (existing.xBodySource) {
+        item.previewText=existing.previewText;
+        item.xBodySource=existing.xBodySource;
+      }
+    }
     const betterByScore = (item.score - existing.score) > 1e-6;
     const betterByQuality = isHigherQualityImageCandidate(item, existing);
     const bothImages = item.kind === 'img' && existing.kind === 'img';
@@ -3797,7 +3875,7 @@ function adoptItem(item) {
     const prevAutoHidden = !!existing.__autoHidden;
     const prevAutoHiddenReason = existing.__autoHiddenReason || '';
     let embedTypeChanged = false;
-    let previewTextChanged = false;
+    let previewTextChanged = xBodyChanged;
     const mergedPreviews = uniqueThumbUrls((existing.previewUrls || []).concat(item.previewUrls || [])).slice(0,4);
     if (!existing.poster && item.poster) { existing.poster = item.poster; previewTextChanged = true; }
     if (!existing.__capturedPoster && item.__capturedPoster) { existing.__capturedPoster = item.__capturedPoster; previewTextChanged = true; }
@@ -4892,6 +4970,7 @@ function createShell() {
     :where(.fmp-css-scope) .lb.open { display: flex; }
     :where(.fmp-css-scope) .lb-counter { position: fixed; top: calc(env(safe-area-inset-top) + 10px); left: 50%; transform: translateX(-50%); min-height: 28px; padding: 5px 10px; border-radius: 999px; background: var(--fmp-overlay, rgba(0,0,0,0.55)); border: 1px solid var(--fmp-line-soft, rgba(255,255,255,0.16)); color: var(--fmp-text, #eee); font-size: 12px; font-variant-numeric: tabular-nums; display: flex; align-items: center; justify-content: center; pointer-events: none; z-index: 4; }
     :where(.fmp-css-scope) .lb-info-panel { position: fixed; top: calc(env(safe-area-inset-top) + 48px); left: 12px; max-width: min(76vw, 420px); padding: 9px 11px; border-radius: 12px; background: var(--fmp-control-bg, #111); border: 1px solid var(--fmp-border-soft, #444); color: var(--fmp-text, #eee); font-size: 11px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; z-index: 4; }
+    :where(.fmp-css-scope) .lb[data-etype="X"][data-kind="embed"] .lb-info-panel {max-height:35vh;overflow:auto;}
     :where(.fmp-css-scope) .lb-info-panel[hidden] { display: none; }
     :where(.fmp-css-scope) .lb-frame { max-width: 92vw; max-height: 78vh; border-radius: 16px; overflow: hidden; background: var(--fmp-bg, #000); display: flex; align-items: center; justify-content: center; position: relative; border: 2px solid var(--fmp-line-soft, rgba(255,255,255,0.16)); box-sizing: border-box; touch-action: pan-y pinch-zoom; }
     :where(.fmp-css-scope) .lb[data-kind="embed"][data-etype="YT"] .lb-frame {
@@ -5121,6 +5200,15 @@ function createShell() {
     }
     :where(.fmp-css-scope) .grid .card.justified-photo .meta div {
       grid-column:1;grid-row:2;min-width:0;font-size:10px;line-height:1.25;overflow-wrap:anywhere;white-space:normal;
+    }
+    :where(.fmp-css-scope) .grid .card[data-etype="X"][data-kind="embed"] .meta div {
+      display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;unicode-bidi:plaintext;
+    }
+    :where(.fmp-css-scope) .grid .card[data-etype="X"][data-kind="embed"] .thumb .ph {
+      padding:30px 7px 6px;unicode-bidi:plaintext;
+    }
+    :where(.fmp-css-scope) .grid .card[data-etype="X"][data-kind="embed"] .ph > div {
+      display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;max-height:3.9em;
     }
     :where(.fmp-css-scope) .grid .card.justified-photo.narrow-photo .meta .open {grid-row:1;}
     :where(.fmp-css-scope) .grid .card.justified-photo.narrow-photo .meta div {grid-column:1 / -1;}
@@ -7193,7 +7281,7 @@ function renderEmbedPlaceholder(ph, item) {
     ph.style.padding = '';
     ph.style.textAlign = '';
   }
-  ph.title = 'TAP FOR LB ' + item.embedType;
+  ph.title = isXPost(item) ? 'X投稿を拡大表示' : 'TAP FOR LB ' + item.embedType;
   const previewLines = getEmbedPreviewLines(item);
   if (previewLines && previewLines.length) {
     if (useClassStyles) {
@@ -7546,7 +7634,8 @@ function createCard(item) {
 
   const thumb = document.createElement('button');
   thumb.className = 'thumb';
-  if (item.kind === 'video' || item.kind === 'embed') thumb.classList.add('is-playable');
+  if (showPlayMark(item)) thumb.classList.add('is-playable');
+  if (isXPost(item)) thumb.title='X投稿を拡大表示';
   const hlabel = document.createElement('div');
   hlabel.className = 'hlabel';
   hlabel.textContent = '非表示';
@@ -7648,7 +7737,7 @@ function createCard(item) {
   if (item.kind === 'embed') {
     const inlineBtn = document.createElement('button');
     inlineBtn.className = 'inline';
-    inlineBtn.textContent = 'IN';
+    inlineBtn.textContent = isXPost(item) ? 'カード内表示' : 'IN';
     listen(inlineBtn,'click', function(ev) {
       ev.preventDefault();
       ev.stopPropagation();
@@ -7660,6 +7749,7 @@ function createCard(item) {
   const open = document.createElement('a');
   open.className = 'open';
   open.textContent = '↗';
+  if (isXPost(item)) open.setAttribute('aria-label','元のX投稿を開く');
   open.href = allowOpen(item.openUrl) ? item.openUrl : item.url;
   listen(open,'click', function(ev) {
     ev.preventDefault();
@@ -7838,7 +7928,7 @@ function updateCard(item) {
   }
   const thumbBtn = item.card.querySelector('.thumb');
   if (thumbBtn) {
-    const playable = (item.kind === 'video' || item.kind === 'embed') && !thumbBtn.querySelector('iframe');
+    const playable = showPlayMark(item) && !thumbBtn.querySelector('iframe');
     thumbBtn.classList.toggle('is-playable', playable);
     if (item.kind === 'embed' && !thumbBtn.querySelector('iframe')) {
       const ph = thumbBtn.querySelector('.ph');
@@ -7972,6 +8062,7 @@ function formatLightboxInfo(item) {
   const lines = [];
   if (item.pageLabel) lines.push(item.pageLabel);
   if (kind) lines.push(kind);
+  if (isXPost(item)) lines.push(item.previewText ? '掲載ページの抜粋：'+item.previewText : '本文未取得');
   if (item.width && item.height) lines.push(item.width + ' × ' + item.height);
   if (host) lines.push(host);
   if ((item.dupCount || 1) > 1) lines.push('dup ×' + item.dupCount);
@@ -9645,12 +9736,8 @@ function getEmbedDetailLines(item) {
   if (!item || item.kind !== 'embed') return [];
   const t = (item.embedType || '').toUpperCase();
   if (t === 'X') {
-    const info = getXStatusInfoFromItem(item);
-    if (info && info.id) {
-      const userLabel = info.user ? ('X @' + info.user) : 'X status';
-      return [userLabel, 'status ' + compactPreviewValue(info.id, 8, 4)];
-    }
-    return ['X'];
+    const id=getXStatusInfoFromItem(item)?.id;
+    return [id ? 'X · '+compactPreviewValue(id,8,4) : 'X投稿'];
   }
   if (t === 'TT') {
     const info = getTikTokVideoInfoFromItem(item);
@@ -9679,6 +9766,7 @@ function getEmbedDetailLines(item) {
 
 function getEmbedPreviewLines(item) {
   if (!item || item.kind !== 'embed') return [];
+  if (isXPost(item)) return [item.previewUrls.length ? '投稿を開く' : (item.previewText || '本文未取得')];
   const previewText = compactPreviewText(item.previewText || '', 64);
   const detailLines = getEmbedDetailLines(item);
   if (!previewText) return detailLines;
@@ -10021,6 +10109,7 @@ function getHideReasonShort(code) {
 }
 
 function formatItemMetaText(item) {
+  if (item && isXPost(item)) return item.previewUrls.length ? (item.previewText || '本文未取得') : getEmbedDetailLines(item)[0];
   let base = (item && item.width && item.height) ? (item.width + '×' + item.height) : ((item && item.kind) ? item.kind.toUpperCase() : '');
   if (item && item.kind === 'embed') {
     const embedLabel = getEmbedMetaLabel(item);
@@ -11006,6 +11095,14 @@ function setupMutationObserver() {
         return;
       }
       mutations = external;
+      const changedPosts=new Set();
+      for (const m of mutations) {
+        if (m.type!=='childList' && m.type!=='characterData') continue;
+        const host=m.type==='childList' ? m.target : m.target.parentElement;
+        const post=host?.closest?.('blockquote.twitter-tweet');
+        if (post) changedPosts.add(post);
+      }
+      changedPosts.forEach(refreshXBody);
       const embedRefs=state.items.embedOrderRefs;
       if (embedRefs && mutations.some(m=>m.type==='childList' &&
           Array.prototype.some.call(m.removedNodes,n=>embedRefs.has(n)))) markLinkOrderDirty();
@@ -11085,6 +11182,9 @@ function setupMutationObserver() {
       attributeFilter: state.cfg.moAttrFilter || undefined,
       attributeOldValue: !!state.cfg.moObserveAttributes
     });
+    // Character edits only inside X fallbacks, sharing disconnect and callback.
+    for (const q of target.querySelectorAll('blockquote.twitter-tweet'))
+      state.mo.obs.observe(q,{subtree:true,characterData:true});
   } catch (e) {
     state.mo.obs = null;
   }
