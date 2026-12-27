@@ -12,7 +12,7 @@ javascript:(function(){
  * dormant acquisition paths, Safari fallbacks and acceptance tests.
  */
 const SCRIPT_NAME = 'img view b64';
-const SCRIPT_REV = '4.00.00-beta.19';
+const SCRIPT_REV = '4.00.00-beta.20';
 const IMAGE_ATTR={width:'width',height:'height',sizes:'sizes',original:'data-original',lazy:'data-lazy',data:'data-src',set:'srcset',lazySet:'data-srcset',src:'src'};
 const SOURCE_ATTR={sizes:IMAGE_ATTR.sizes,type:'type',media:'media',set:IMAGE_ATTR.set,lazySet:IMAGE_ATTR.lazySet,src:IMAGE_ATTR.src};
 const BLANK_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
@@ -139,7 +139,6 @@ const state = {
     paused: false,
     pausedByScroll: false,
     scrollPauseUntil: 0,
-    scrollPriorityRescueUsed: false,
     scrollResumeTimer: 0,
     scrollEndScanTimer: 0,
     pumpScheduled: false,
@@ -754,7 +753,6 @@ function cleanupUi() {
     }
     state.thumb.pausedByScroll = false;
     state.thumb.scrollPauseUntil = 0;
-    state.thumb.scrollPriorityRescueUsed = false;
     if (state.thumb.repaintRaf) {
       cancelAnimationFrame(state.thumb.repaintRaf);
       state.thumb.repaintRaf = 0;
@@ -1069,7 +1067,6 @@ function initCfg() {
     thumbScrollPauseMs: 60,
     thumbScrollResumeMs: 80,
     thumbScrollEndScanMs: 120,
-    thumbScrollPriorityOnly: false,
     thumbTimeoutMs: 20000,
     thumbRetryMax: 0,
     thumbRetryDelayMs: 350,
@@ -5798,6 +5795,14 @@ function scheduleOverlayShow(item, card, delayMs) {
     };
 
     if (state.thumb && state.thumb.pausedByScroll) {
+      // Only overlay callbacks remain deferred. Drop completed attempts
+      // during long gestures instead of retaining their detached cards.
+      showNow.live=live;
+      const slot=state.thumb;
+      if(slot.uiQueue && slot.uiQueue.length>=16){
+        slot.uiQueue=slot.uiQueue.slice(slot.uiQueueHead).filter(fn=>fn.live());
+        slot.uiQueueHead=0;
+      }
       thumbQueueUi(showNow);
       return;
     }
@@ -6192,22 +6197,7 @@ function applyThumbMetrics(item, img, card, live=()=>true) {
       }
 
       releaseSourceEl(item, 'thumb-metrics');
-      // スクロール中はrect計測を避け、後で分割適用
-      if (state.thumb && state.thumb.pausedByScroll) {
-        if (img && img.dataset) {
-          if (img.dataset.fmpFitQueued === '1') return;
-          img.dataset.fmpFitQueued = '1';
-        }
-        thumbQueueUi(function() {
-          try {
-            if(!live())return;
-            if (img && img.dataset) img.dataset.fmpFitQueued = '0';
-          } catch (e) {}
-          thumbApplyFit(img);
-        });
-        return;
-      }
-
+      // Uses natural dimensions and the configured box, no rect read.
       thumbApplyFit(img);
     }
   } catch (e) {}
@@ -6216,27 +6206,6 @@ function applyThumbMetrics(item, img, card, live=()=>true) {
 function isRectInGridView(rect, gridRect) {
   if (!rect || !gridRect) return false;
   return rect.bottom >= gridRect.top && rect.top <= gridRect.bottom;
-}
-
-function isCardInGridView(card, gridRect) {
-  if (!card || typeof card.getBoundingClientRect !== 'function') return false;
-  let cardRect = null;
-  try {
-    cardRect = card.getBoundingClientRect();
-  } catch (e) {
-    cardRect = null;
-  }
-  if (!cardRect) return false;
-  let g = gridRect || null;
-  if (!g && state.ui && state.ui.grid && typeof state.ui.grid.getBoundingClientRect === 'function') {
-    try {
-      g = state.ui.grid.getBoundingClientRect();
-    } catch (e) {
-      g = null;
-    }
-  }
-  if (!g) return false;
-  return isRectInGridView(cardRect, g);
 }
 
 function isEntryInGridView(entry, gridRect) {
@@ -6254,76 +6223,9 @@ function resolveIoGridRect(entry) {
 }
 
 function revealThumb(card, img, live) {
-  // スクロール中はUI反映を遅延（ただし表示中カードは即時反映）
-  let scrolling = false;
-  let inViewNow = false;
-  if (state.thumb && state.thumb.pausedByScroll) {
-    scrolling = true;
-    let resolvedFromIO = false;
-    if (state.thumb.observer && card && card.dataset && card.dataset.id) {
-      const item = state.items && state.items.byId ? state.items.byId.get(card.dataset.id) : null;
-      if (item) {
-        inViewNow = !!item.__thumbInView;
-        resolvedFromIO = true;
-      }
-    }
-    if (resolvedFromIO && !inViewNow) {
-      try {
-        const grid = state.ui ? state.ui.grid : null;
-        if (grid && typeof grid.getBoundingClientRect === 'function') {
-          const gridRect = grid.getBoundingClientRect();
-          if (isCardInGridView(card, gridRect)) {
-            inViewNow = true;
-            const item = state.items && state.items.byId ? state.items.byId.get(card.dataset.id) : null;
-            if (item) item.__thumbInView = 1;
-          }
-        }
-      } catch (e) {}
-    }
-    if (!resolvedFromIO) {
-      let gridRect = null;
-      if (state.ui && state.ui.grid && typeof state.ui.grid.getBoundingClientRect === 'function') {
-        try {
-          gridRect = state.ui.grid.getBoundingClientRect();
-        } catch (e) {
-          gridRect = null;
-        }
-      }
-      inViewNow = isCardInGridView(card, gridRect);
-    }
-  }
-
-  if (scrolling && !inViewNow) {
-    if (img && img.dataset) {
-      if (img.dataset.fmpRevealQueued === '1') return;
-      img.dataset.fmpRevealQueued = '1';
-    }
-    thumbQueueUi(function() {
-      try {
-        if(!live())return;
-        if (img && img.dataset) img.dataset.fmpRevealQueued = '0';
-      } catch (e) {}
-      if (img && img.isConnected) img.style.opacity = '1';
-      if (card && card.isConnected) hideThumbOverlay(card);
-
-      if (img && img.isConnected) {
-        if(live())queueRepaint(img);
-        if (state.env && state.env.isIOS && state.thumb && state.thumb.pausedByScroll) {
-          const nudged = img.dataset ? img.dataset.fmpNudged : img.getAttribute('data-fmp-nudged');
-          if (nudged !== '1') {
-            if (img.dataset) img.dataset.fmpNudged = '1';
-            else img.setAttribute('data-fmp-nudged', '1');
-            setTimeout(function() {
-              if(live())queueRepaint(img);
-            }, 30);
-          }
-        }
-      }
-    });
-    return;
-  }
-
-  // 通常（非スクロール中）または表示中カードは即反映
+  // A completed overscan node may enter before scrollend. Commit opacity
+  // now; retain the frame-budgeted repaint and ownership checks.
+  if(!live())return;
   if (img) img.style.opacity = '1';
   hideThumbOverlay(card);
   if (img) {
@@ -6527,7 +6429,6 @@ function initThumbLoader() {
 
   const markScrollPause = function() {
     if (!state.thumb) return;
-    if (!state.thumb.pausedByScroll) state.thumb.scrollPriorityRescueUsed = false;
     state.thumb.pausedByScroll = true;
     state.thumb.scrollPauseUntil = Date.now() + (state.cfg.thumbScrollPauseMs || 0);
     if (state.thumb.scrollResumeTimer) {
@@ -6656,20 +6557,6 @@ function popThumbQueue() {
   return item;
 }
 
-function popPriorityThumbQueue() {
-  if (!state.thumb) return null;
-  let item = null;
-  while (state.thumb.queuePriHead < state.thumb.queuePri.length) {
-    item = vgPop(state.thumb.queuePri[state.thumb.queuePriHead++]);
-    if (item) break;
-    item = null;
-  }
-  compactThumbQueue('pri');
-  if (item) perfCount('thumb.pop.priority');
-  perfGauge('thumb.queue', thumbQueueLength());
-  return item;
-}
-
 function promoteQueuedThumbItem(item) {
   if (!state.thumb || !item) return;
   if (item.__thumbQueuedPri === 1) return;
@@ -6678,12 +6565,6 @@ function promoteQueuedThumbItem(item) {
   if (pos >= 0) q.splice(pos, 1);
   perfCount('thumb.promote');
   pushThumbQueue(item, true);
-}
-
-function requeueThumbItem(item) {
-  if (!state.thumb || !item) return;
-  perfCount(item.__thumbQueuedPri === 1 ? 'thumb.requeue.priority' : 'thumb.requeue.normal');
-  pushThumbQueue(item, item.__thumbQueuedPri === 1);
 }
 
 function thumbSchedulePump() {
@@ -6725,7 +6606,7 @@ function thumbEnqueue(item, priority) {
   thumbSchedulePump();
 }
 
-function thumbPump() {
+function thumbPump(ranked) {
   if (state.ui.disposed || !state.thumb || state.thumb.paused) return;
   const prevMax = state.thumb.max || 0;
   const baseMax = getThumbMaxConcurrent() || 0;
@@ -6762,84 +6643,22 @@ function thumbPump() {
     return;
   }
 
-  const hasIO = !!state.thumb.observer;
-  let gridRect = null;
-  if (!hasIO) {
-    const grid = state.ui ? state.ui.grid : null;
-    if (!grid || typeof grid.getBoundingClientRect !== 'function') return;
-    gridRect = grid.getBoundingClientRect();
+  // During motion only the measured layout dispatches. IO rootBounds
+  // includes overscan and FIFO priority can belong to the previous view.
+  if(!ranked)return;
+  const slot=state.thumb;
+  for(const {it} of ranked.sort((a,b)=>a.score-b.score)){
+    if(slot.inFlight>=max)break;
+    if(!slot.queued.has(it.id) || !vgPop(it.__ticket))continue;
+    slot.queued.delete(it.id);it.__ticket=null;it.__thumbQueuedPri=0;
+    if(!it.__failed && !it.__thumbLoading && (!it.__thumbLoaded || it.__listUpgradePreview))startThumbLoad(it);
   }
-  const probeLimit = 36;
-  if (hasIO && state.cfg.thumbScrollPriorityOnly) {
-    let requeued = 0;
-    const requeueLimit = Math.max(6, Math.min(probeLimit, (max || 1) * 6));
-    for (let i = 0; i < probeLimit && state.thumb.inFlight < max && thumbPriorityQueueLength(); i += 1) {
-      const item = popPriorityThumbQueue();
-      if (!item) continue;
-      if (item.__failed || (item.__thumbLoaded && !item.__listUpgradePreview) || item.__thumbLoading) {
-        state.thumb.queued.delete(item.id);
-        item.__thumbQueuedPri = 0;
-        continue;
-      }
-      if (!item.card) {
-        state.thumb.queued.delete(item.id);
-        item.__thumbQueuedPri = 0;
-        continue;
-      }
-      if (!item.__thumbInView) {
-        requeueThumbItem(item);
-        requeued += 1;
-        if (requeued >= requeueLimit) break;
-        continue;
-      }
-      state.thumb.queued.delete(item.id);
-      item.__thumbQueuedPri = 0;
-      startThumbLoad(item);
+  // Direct dispatch and virtual detach invalidate tickets without popping.
+  for(const key of ['queue','queuePri']){
+    const head=key+'Head';
+    if(slot[key].length>slot.queued.size+32){
+      slot[key]=slot[key].slice(slot[head]).filter(vgPop);slot[head]=0;
     }
-    if (
-      state.thumb.inFlight < max &&
-      !thumbPriorityQueueLength() &&
-      thumbQueueLength() &&
-      !state.thumb.scrollPriorityRescueUsed &&
-      typeof state.thumb.scanNow === 'function'
-    ) {
-      state.thumb.scrollPriorityRescueUsed = true;
-      perfCount('thumb.scrollPriorityRescue');
-      state.thumb.scanNow();
-    }
-    return;
-  }
-  let requeued = 0;
-  const requeueLimit = Math.max(6, Math.min(probeLimit, (max || 1) * 6));
-  for (let i = 0; i < probeLimit && state.thumb.inFlight < max && thumbQueueLength(); i++) {
-    const item = popThumbQueue();
-    if (!item) continue;
-    if (item.__failed || (item.__thumbLoaded && !item.__listUpgradePreview) || item.__thumbLoading) {
-      state.thumb.queued.delete(item.id);
-      item.__thumbQueuedPri = 0;
-      continue;
-    }
-    if (!item.card) {
-      state.thumb.queued.delete(item.id);
-      item.__thumbQueuedPri = 0;
-      continue;
-    }
-    if (hasIO) {
-      if (!item.__thumbInView) {
-        requeueThumbItem(item);
-        requeued += 1;
-        if (requeued >= requeueLimit) break;
-        continue;
-      }
-    } else if (!isCardInGridView(item.card, gridRect)) {
-      requeueThumbItem(item);
-      requeued += 1;
-      if (requeued >= requeueLimit) break;
-      continue;
-    }
-    state.thumb.queued.delete(item.id);
-    item.__thumbQueuedPri = 0;
-    startThumbLoad(item);
   }
 }
 
@@ -7619,19 +7438,30 @@ function vgLayout(jump){
     s.left=b.x+'px';s.top=(b.y-vg.delta)+'px';
   }
   if(!busy && Math.abs(goal-g.scrollTop)>.5)g.scrollTop=goal;
+  const dy=top-vg.lastTop;
   vg.lastTop=g.scrollTop;vg.anchorId=ref?.it.id;
   fresh.reverse();
   for(const card of fresh){vg.ro?.observe(card);observeThumbCard(card);}
   if(fresh.length || !state.thumb.observer)state.thumb.scanNow?.();
   // The measured viewport is available now. Do not wait for IO and a
   // second frame to dispatch its requests. Keep IO for speculative loads.
-  const rect=g.getBoundingClientRect();
+  const rect=g.getBoundingClientRect(),ranked=[];
+  const moving=state.thumb.pausedByScroll;
+  // Prefer the entering edge at speed, not cards about to leave. At
+  // walking pace fill visible holes first, then at most half a screen.
+  const fast=Math.abs(dy)>height*.045;
   for(const i of indices){
     const it=vg.boxes[i].it,r=it.card.getBoundingClientRect();
     it.__thumbInView=+(r.bottom>rect.top && r.top<rect.bottom);
-    if(it.__thumbInView && !it.__listUpgradePreview)thumbEnqueue(it,true);
+    const distance=dy<0?rect.top-r.bottom:r.top-rect.bottom;
+    const ahead=moving && dy && distance>=0 && distance<height*.5;
+    if((it.__thumbInView || ahead) && !it.__listUpgradePreview)thumbEnqueue(it,!!it.__thumbInView);
+    if(moving && (it.__thumbInView || ahead) && state.thumb.queued.has(it.id)){
+      const score=fast?Math.abs(distance-height*.25):ahead?height+distance:Math.abs((r.top+r.bottom-rect.top-rect.bottom)/2);
+      ranked.push({it,score});
+    }
   }
-  if(thumbPriorityQueueLength())thumbPump();
+  if(moving || thumbPriorityQueueLength())thumbPump(ranked);
 }
 function vgTicket(it){
   const t={it,view:it.__mount,run:state.runToken,serial:++vg.serial};it.__ticket=t;return t;
