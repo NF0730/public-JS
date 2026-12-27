@@ -12,7 +12,7 @@ javascript:(function(){
  * dormant acquisition paths, Safari fallbacks and acceptance tests.
  */
 const SCRIPT_NAME = 'img view b64';
-const SCRIPT_REV = '4.00.00-beta.18';
+const SCRIPT_REV = '4.00.00-beta.19';
 const IMAGE_ATTR={width:'width',height:'height',sizes:'sizes',original:'data-original',lazy:'data-lazy',data:'data-src',set:'srcset',lazySet:'data-srcset',src:'src'};
 const SOURCE_ATTR={sizes:IMAGE_ATTR.sizes,type:'type',media:'media',set:IMAGE_ATTR.set,lazySet:IMAGE_ATTR.lazySet,src:IMAGE_ATTR.src};
 const BLANK_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
@@ -2855,7 +2855,10 @@ function isFacebookVideoDiv(node) {
   return node.tagName==='DIV' && node.hasAttribute('data-href') && node.matches('div.fb-video');
 }
 
-function extractFromDocument(doc, source, baseUrl, viewerRoot) {
+const embedSelector='iframe[src],iframe[data-src],iframe[data-lazy-src],'+VIDEO_PLACEHOLDERS;
+const quoteSelector='blockquote.imgur-embed-pub[data-id], blockquote[data-id][class*="imgur-embed"]';
+function extractFromDocument(doc, source, baseUrl, viewerRoot, slice) {
+  const select=selector=>slice ? slice.filter(el=>el.matches(selector)) : queryAllIncludingRoot(doc,selector);
   const items = [];
   const orderCache = new WeakMap();
   const cssHiddenCache=new WeakMap();
@@ -2905,7 +2908,7 @@ function extractFromDocument(doc, source, baseUrl, viewerRoot) {
       scope: inBody || (standaloneMedia && el.parentElement === doc.body && /^(IMG|VIDEO)$/.test(el.tagName)) ? 'body' : ''
     };
   };
-  const imgs = queryAllIncludingRoot(doc, 'img');
+  const imgs = select('img');
   imgs.forEach(function(img) {
     retireImageSources(img);
     const scopeInfo = getScopedInfo(img);
@@ -2946,7 +2949,7 @@ function extractFromDocument(doc, source, baseUrl, viewerRoot) {
     }
   });
 
-  const videos = queryAllIncludingRoot(doc, 'video');
+  const videos = select('video');
   videos.forEach(function(video) {
     const scopeInfo = getScopedInfo(video);
     if (scopeInfo.skip) return;
@@ -2976,7 +2979,7 @@ function extractFromDocument(doc, source, baseUrl, viewerRoot) {
     });
   });
 
-  const links = queryAllIncludingRoot(doc, 'a[href]');
+  const links = select('a[href]');
   for(const a of links)retireImageSources(a);
   links.forEach(function(a) {
     const scopeInfo = getScopedInfo(a);
@@ -3097,7 +3100,7 @@ function extractFromDocument(doc, source, baseUrl, viewerRoot) {
     }
   });
 
-  const embedNodes = queryAllIncludingRoot(doc, 'iframe[src],iframe[data-src],iframe[data-lazy-src],'+VIDEO_PLACEHOLDERS);
+  const embedNodes = select(embedSelector);
   embedNodes.forEach(function(fr) {
     const scopeInfo = getScopedInfo(fr);
     if (scopeInfo.skip) return;
@@ -3141,7 +3144,7 @@ function extractFromDocument(doc, source, baseUrl, viewerRoot) {
     }, baseUrl));
   });
 
-  const bqs = queryAllIncludingRoot(doc, 'blockquote.imgur-embed-pub[data-id], blockquote[data-id][class*=\"imgur-embed\"]');
+  const bqs = select(quoteSelector);
   bqs.forEach(function(el) {
     const scopeInfo = getScopedInfo(el);
     if (scopeInfo.skip) return;
@@ -3345,7 +3348,35 @@ async function collectInitial() {
   perfCount('collect');
   updateProgress('scan', 'dom');
   const beforeDom = state.items.list.length;
-  addItems(extractFromDocument(document, 'dom', location.href));
+  // Snapshot membership once, in page order (not all IMG before all A).
+  // Each turn re-reads live attributes, scope, positions and CSS evidence.
+  // Observe before yielding: mutations behind the cursor still need a rescan.
+  const nodes=queryAllIncludingRoot(document,'img,video,a[href],'+embedSelector+','+quoteSelector);
+  const chunk=state.cfg.renderChunk;
+  state.domCandidates=nodes.length;
+  if(nodes.length>chunk)setupMutationObserver();
+  for(let i=0;i<nodes.length;){
+    // A short head, then amortize scope/order/visibility passes over larger turns.
+    const end=Math.min(nodes.length,i+(i?chunk*12:chunk));
+    const slice=nodes.slice(i,end).filter(el=>el.isConnected && el.ownerDocument===document);
+    const q=state.items.renderQueue, start=q.length;
+    addItems(extractFromDocument(document,'dom',location.href,null,slice));
+    // Preserve the extractor's within-batch dedup rules. Only publication
+    // order changes: a leading link must not wait for later image tags.
+    const pending=q.splice(start),ranks=new Map();
+    pending.sort((a,b)=>compareMediaOrder(a,b,ranks));
+    for(const it of pending)q.push(it);
+    if(!start && !vg.order.length && pending.length){
+      cancelAnimationFrame(state.items.renderRaf);state.items.renderRaf=0;
+      flushRender();
+    }
+    i=end;
+    if(i<nodes.length){
+      await sleep(0);
+      if(!isRunCurrent())return;
+    }
+  }
+  state.domCandidates=0;
   perfCount('collect.dom.items', state.items.list.length - beforeDom);
   state.log.push('collect', 'dom +' + (state.items.list.length - beforeDom) + ' total=' + state.items.list.length);
 
@@ -6310,11 +6341,18 @@ function revealThumb(card, img, live) {
   }
 }
 
+function thumbPageSize(){
+  return Math.max(state.domCandidates||0,state.items.list.length);
+}
 function getThumbMaxConcurrent() {
   if (state.env.isIPhone) {
     let max = state.cfg.thumbConcurrentIphone || 3;
-    const count = state.items && state.items.list ? state.items.list.length : 0;
-    if (count >= 320) max = Math.min(max, 1);
+    // While only a prefix is known, throttle conservatively by candidate
+    // count; never bootstrap a large page at the small-page rate.
+    const count = thumbPageSize();
+    // A lone slow head must not serialize the rest of the screen. Allow
+    // a second visible request only, never a second speculative request.
+    if (count >= 320) max = Math.min(max,thumbPriorityQueueLength()?2:1);
     else if (count >= 180) max = Math.min(max, 2);
     return max;
   }
@@ -6714,6 +6752,11 @@ function thumbPump() {
       state.thumb.queued.delete(item.id);
       item.__thumbQueuedPri = 0;
       if (item.__failed || (item.__thumbLoaded && !item.__listUpgradePreview) || item.__thumbLoading) continue;
+      if(state.env.isIPhone && thumbPageSize()>=320 && state.thumb.inFlight && !item.__thumbInView){
+        thumbEnqueue(item,false);
+        if(thumbPriorityQueueLength())continue;
+        break;
+      }
       startThumbLoad(item);
     }
     return;
@@ -7486,8 +7529,11 @@ function vgAnchor(boxes,top,height,sticky){
 function vgLayout(jump){
   const g=state.ui.grid;
   if(!g || !g.isConnected || state.ui.disposed || !ownsRun() || !g.clientWidth)return;
-  const top=g.scrollTop,height=g.clientHeight,logicalTop=top+vg.delta;
-  const previous=vg.boxes||[], old=vgAnchor(previous,logicalTop,height,
+  const top=g.scrollTop,height=g.clientHeight,logicalTop=top<=0 ? 0 : Math.max(0,top+vg.delta);
+  // At the origin the anchor is the page boundary, not whichever item
+  // happened to publish first. Read the live position (scroll events lag);
+  // retain pending touch compensation and allow explicit return jumps.
+  const previous=vg.boxes||[], old=logicalTop<=0 ? null : vgAnchor(previous,logicalTop,height,
     Math.abs(top-vg.lastTop)<1?vg.anchorId:null);
   let offset=old?logicalTop-old.y:0;
   const width=g.clientWidth,wide=matchMedia('(min-width:900px)').matches;
@@ -7533,7 +7579,7 @@ function vgLayout(jump){
   const margin=Math.max(getAdaptiveThumbRootMarginPx(),getThumbIoRootMarginPx(),height*.65);
   const active=new Set(),fresh=[];
   function include(y){vgRange(vg.boxes,y-margin,y+height+margin,i=>active.add(i));}
-  include(desired());if(busy)include(top);
+  include(desired());
   for(const it of vg.mounted){
     const i=vg.positions.get(it);
     if(active.has(i))continue;
@@ -7561,27 +7607,31 @@ function vgLayout(jump){
   }
   // Commit measured positions and scroll extent together, not one frame later.
   if(changed!==Infinity){vgPlace(vg,changed);vgSchedule();}
-  g.style.setProperty('--vg-extent',Math.ceil(vg.extent)+'px');
+  // A touch or momentum scroll owns native scrollTop. Apply the same
+  // logical correction to the painted coordinates until we can transfer
+  // it atomically to scrollTop. Shift the end spacer too, so a shrink
+  // does not clamp the native position halfway through the gesture.
+  const goal=desired();
+  vg.delta=busy && top>0 && vg.boxes.length ? goal-top : 0;
+  g.style.setProperty('--vg-extent',Math.ceil(vg.extent-vg.delta)+'px');
   for(const i of indices){
     const b=vg.boxes[i],s=b.it.card.style;
-    s.left=b.x+'px';s.top=b.y+'px';
+    s.left=b.x+'px';s.top=(b.y-vg.delta)+'px';
   }
-  if(busy)vg.delta=desired()-g.scrollTop;
-  else {vg.delta=0;if(Math.abs(desired()-g.scrollTop)>.5)g.scrollTop=desired();}
+  if(!busy && Math.abs(goal-g.scrollTop)>.5)g.scrollTop=goal;
   vg.lastTop=g.scrollTop;vg.anchorId=ref?.it.id;
   fresh.reverse();
   for(const card of fresh){vg.ro?.observe(card);observeThumbCard(card);}
   if(fresh.length || !state.thumb.observer)state.thumb.scanNow?.();
-  // IO with a positive margin need not fire again when crossing the viewport.
-  if(state.thumb.observer && state.thumb.queued.size){
-    const rect=g.getBoundingClientRect();
-    for(const it of vg.mounted){
-      if(!state.thumb.queued.has(it.id) || !vg.positions.has(it))continue;
-      const r=it.card.getBoundingClientRect();
-      it.__thumbInView=+(r.bottom>rect.top && r.top<rect.bottom);
-      if(it.__thumbInView && !it.__listUpgradePreview)thumbEnqueue(it,true);
-    }
+  // The measured viewport is available now. Do not wait for IO and a
+  // second frame to dispatch its requests. Keep IO for speculative loads.
+  const rect=g.getBoundingClientRect();
+  for(const i of indices){
+    const it=vg.boxes[i].it,r=it.card.getBoundingClientRect();
+    it.__thumbInView=+(r.bottom>rect.top && r.top<rect.bottom);
+    if(it.__thumbInView && !it.__listUpgradePreview)thumbEnqueue(it,true);
   }
+  if(thumbPriorityQueueLength())thumbPump();
 }
 function vgTicket(it){
   const t={it,view:it.__mount,run:state.runToken,serial:++vg.serial};it.__ticket=t;return t;
@@ -9898,7 +9948,9 @@ function flushRender() {
   perfCount('render.flush');
   state.items.renderScheduled = false;
   let count=0;
-  const limit=Math.min(state.cfg.renderChunk,renderQueueLength());
+  // After the head, publish larger logical batches. Mounting still depends
+  // only on the viewport and bounded overscan, not this batch size.
+  const limit=Math.min(state.cfg.renderChunk*(vg.order.length?8:1),renderQueueLength());
   for(let i=0;i<limit;i++){
     const item=popRenderQueue();
     if(!item || item.__failed || r5Phase.get(item)!=='waiting')continue;
