@@ -12,7 +12,7 @@ javascript:(function launchImgView(){
  * dormant acquisition paths, Safari fallbacks and acceptance tests.
  */
 const SCRIPT_NAME = 'img view b64';
-const SCRIPT_REV = '4.00.00-beta.22';
+const SCRIPT_REV = '4.00.00-beta.23';
 const IMAGE_ATTR={width:'width',height:'height',sizes:'sizes',original:'data-original',lazy:'data-lazy',data:'data-src',set:'srcset',lazySet:'data-srcset',src:'src'};
 const SOURCE_ATTR={sizes:IMAGE_ATTR.sizes,type:'type',media:'media',set:IMAGE_ATTR.set,lazySet:IMAGE_ATTR.lazySet,src:IMAGE_ATTR.src};
 const BLANK_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
@@ -178,6 +178,7 @@ const state = {
     queueDedup: new Set(),
     queuePriority: new Set(),
     pageOrder: new Map(),
+    articlePages:new Map(), articleMax:0,
     contentRoutes: new Map(),
     linkSlots: new Map(),
     linkEdges: new Map(),
@@ -2564,8 +2565,26 @@ function compareOrderPath(a,b) {
   return a.length-b.length;
 }
 
+// Only confirmed article responses get numeric rank; a request is not proof.
+function articleNumber(url,doc,requested) {
+  const key=normalizeCrawlUrl(url),u=new URL(key);
+  const marker=doc.querySelector('.article-inner-pager .page-current,#entryPageNav .page-current') || doc.querySelector('article .pager .page-current,article .pagination .page-current');
+  const m=marker && /^\s*(\d+)(?:\s*\/\s*\d+)?\s*$/.exec(marker.textContent);
+  const raw=u.searchParams.get('p') || u.searchParams.get('page');
+  const n=m ? +m[1] : raw ? (/^\d+$/.test(raw)?+raw:0) :
+    (!requested || key===normalizeCrawlUrl(location.href) || !u.search ? 1 : 0);
+  return n>0 && Number.isSafeInteger(n)?n:0;
+}
+function registerArticle(url,doc,requested) {
+  const page=articleNumber(url,doc,requested),key=normalizeCrawlUrl(url);
+  state.crawl.articlePages.set(key,page);
+  state.crawl.contentRoutes.set(key,'page');
+  return page || '?';
+}
+
 function pageOrderRank(url) {
   const key = normalizeCrawlUrl(url);
+  if (state.crawl.articlePages.has(key)) return [1,0,state.crawl.articlePages.get(key)||Infinity];
   if (key === normalizeCrawlUrl(location.href)) return [0];
   try {
     const a = new URL(url,location.href), b = new URL(location.href);
@@ -2677,6 +2696,15 @@ function recordViewerNumbers(from,to) {
 
 function resolveLinkSlots(cache,ranks,readOnly=false) {
   const result=new Map(), pending=[];
+  // Sorting chooses one slot. Provenance must also follow later links,
+  // even through an already visited redirect or continuation cycle.
+  const origins=new Map(), work=[];
+  function note(key,page){
+    if(!state.crawl.articlePages.has(page) || state.crawl.contentRoutes.get(key)==='page')return;
+    let set=origins.get(key);
+    if(!set)origins.set(key,set=new Set());
+    if(!set.has(page)){set.add(page);work.push([key,page]);}
+  }
   const offer=(key,pos)=>{
     if (state.crawl.contentRoutes.get(key)==='page') return;
     const old=result.get(key);
@@ -2695,8 +2723,13 @@ function resolveLinkSlots(cache,ranks,readOnly=false) {
         path=mediaOrderPath(el,cache);
         if(!readOnly)source.__orderPath=path;
       }
+      note(key,source.__orderPage);
       offer(key,{__orderPage:source.__orderPage,__orderPath:path.concat(-1,0)});
     }
+  }
+  for(let i=0;i<work.length;i++){
+    const [key,page]=work[i];
+    state.crawl.linkEdges.get(key)?.forEach((_,to)=>note(to,page));
   }
   // Only strictly earlier paths propagate, including across prev/next cycles.
   for (let i=0;i<pending.length;i++) {
@@ -2710,6 +2743,7 @@ function resolveLinkSlots(cache,ranks,readOnly=false) {
         aliasOf:step ? null : (source.aliasOf || key)});
     }
   }
+  for(const [key,set] of origins)if(result.has(key))result.get(key).articleSources=set;
   // Resolve cycles and the earliest entry first. Order only inside the
   // selected slot by explicit page number, then by distance for ties.
   if (state.crawl.viewerNumbers.size) {
@@ -2776,7 +2810,7 @@ function hasReplaceableEmbedSource(item) {
 
 function keepEarlierMediaOrder(existing,item) {
   if (!existing.__orderPath || !item.__orderPath) return;
-  if (existing.kind==='img' && item.kind==='img') rememberOrderSources(existing,item);
+  if ((existing.kind==='img' && item.kind==='img') || state.crawl.articlePages.size) rememberOrderSources(existing,item);
   if (hasReplaceableEmbedSource(existing) && existing.embedType===item.embedType) {
     // A hidden fallback must not move the visible widget. Keep both live
     // positions during the brief overlap, not the detached quote's old path.
@@ -2785,7 +2819,7 @@ function keepEarlierMediaOrder(existing,item) {
       existing.__orderPage=item.__orderPage;
       existing.__orderPath=item.__orderPath;
       existing.__orderRef=item.__orderRef;
-      existing.pageLabel=item.pageLabel;
+      existing.pageUrl=item.pageUrl;existing.pageLabel=item.pageLabel;
       state.items.orderDirty=true;
       if (existing.card) setTextIfChanged(existing.card.querySelector('.chip-page'),existing.pageLabel);
       return;
@@ -2817,9 +2851,38 @@ function keepEarlierMediaOrder(existing,item) {
     existing.__orderPath=item.__orderPath;
     existing.__orderRef=item.__orderRef;
     existing.__orderEvidence=item.__orderEvidence;
-    existing.pageLabel=item.pageLabel;
+    existing.pageUrl=item.pageUrl;existing.pageLabel=item.pageLabel;
     state.items.orderDirty=true;
     if (existing.card) setTextIfChanged(existing.card.querySelector('.chip-page'),existing.pageLabel);
+  }
+}
+
+function refreshArticleSources(it,slots){
+  const pages=state.crawl.articlePages;
+  if(!it.__visualGroup && !state.items.orderSources.has(it) && pages.has(it.__orderPage) &&
+      it.articleSources?.length===1 && it.articleSources[0]===it.__orderPage &&
+      it.pageLabel==='P'+(pages.get(it.__orderPage)||'?'))return;
+  const sources=new Set(), media=new Set();
+  const include=item=>{
+    for(const src of state.items.orderSources.get(item)||[item]){
+      if(src.__orderEvidence?.retired || src.__orderEvidence?.hidden || (src.__orderRef && !src.__orderRef.deref()?.isConnected))continue;
+      const key=src.__orderPage;
+      media.add(key);
+      if(pages.has(key))sources.add(key);
+      else slots.get(key)?.articleSources?.forEach(url=>sources.add(url));
+    }
+  };
+  include(it);
+  if(it.__visualGroup && !it.__hashDup)for(const e of it.__visualGroup)if(e.item.__hashDup)include(e.item);
+  const order=displayOrder(it), primary=order.__inner?.__orderPage || order.__orderPage;
+  it.pageUrl=primary;
+  it.mediaPages=[...media].sort();
+  it.articleSources=[...sources].sort((a,b)=>(pages.get(a)||Infinity)-(pages.get(b)||Infinity)||a.localeCompare(b));
+  const labels=new Set(it.articleSources.map(url=>'P'+(pages.get(url)||'?')));
+  const label=[...labels].join('/') || 'P?';
+  if(it.pageLabel!==label){
+    it.pageLabel=label;
+    if(it.card)setTextIfChanged(it.card.querySelector('.chip-page'),label);
   }
 }
 
@@ -2835,6 +2898,7 @@ function syncMediaOrder() {
       refreshDisplayOrder(it,slots,cache,ranks);
     }
     for(const group of state.items.visualGroups)if(group.length>1)refreshVisualGroup(group,ranks);
+    if(state.crawl.articlePages.size)for(const it of cards)refreshArticleSources(it,slots);
     cards.sort((a,b)=>compareMediaOrder(displayOrder(a.__visualOrder || a),displayOrder(b.__visualOrder || b),ranks) || a.index-b.index);
     // Winner changes above have already participated in this sort.
     state.items.orderDirty=false;
@@ -3704,7 +3768,7 @@ function mergeBest(target, candidate) {
   if(target.requestUrl!==candidate.requestUrl)target.__upgradeFailedFor='';
   const keepId = target.id;
   const keepIndex = target.index;
-  const keepOrder = [target.__orderPage,target.__orderPath,target.__orderRef,target.__orderEvidence,target.pageLabel];
+  const keepOrder = [target.__orderPage,target.__orderPath,target.__orderRef,target.__orderEvidence,target.pageLabel,target.pageUrl];
   const keepCard = target.card;
   const keepDup = target.dupCount || 1;
   const keepUrl = target.url;
@@ -3759,7 +3823,7 @@ function mergeBest(target, candidate) {
   if(keepPreviewSize)[target.width,target.height]=keepPreviewSize;
   target.id = keepId;
   target.index = keepIndex;
-  [target.__orderPage,target.__orderPath,target.__orderRef,target.__orderEvidence,target.pageLabel] = keepOrder;
+  [target.__orderPage,target.__orderPath,target.__orderRef,target.__orderEvidence,target.pageLabel,target.pageUrl] = keepOrder;
   target.card = keepCard;
   target.dupCount = keepDup;
   if (!target.embedType && keepEmbedType) target.embedType = keepEmbedType;
@@ -3817,6 +3881,7 @@ function adoptItem(item) {
   }
   if (existing) {
     keepEarlierMediaOrder(existing,item);
+    if(state.crawl.articlePages.size)state.items.orderDirty=true;
     // Keep the first identified body across iframe replacement and score
     // changes. A later edit from that same fallback can refresh it.
     let xBodyChanged=false;
@@ -4155,6 +4220,7 @@ function collectCrawlLinksFromDocument(doc, baseUrl, details) {
     const key=normalizeCrawlUrl(list[list.length-1]);
     if(routes.size>=state.cfg.crawlMaxQueue+state.cfg.crawlBoostLimit && !routes.has(key)){list.pop();return;}
     const old=routes.get(key);
+    if(old==='page' && kind!=='page')return;
     const route=kind==='page'?(parentKind==='page'?'page':'gallery'):kind;
     if(!old || route==='page' || (old==='probe' && route==='gallery'))routes.set(key,route);
     if (route==='page') {
@@ -4219,6 +4285,7 @@ function buildPagerPlan(baseUrl, doc) {
   } catch (e) {
     return null;
   }
+  const explicit=new Map();
   let max = 1;
   let param = '';
   const links = Array.from(doc.querySelectorAll('a[href]'));
@@ -4233,8 +4300,11 @@ function buildPagerPlan(baseUrl, doc) {
     const page = u.searchParams.get('page');
     const raw = p || page;
     if (!raw) return;
-    const n = parseInt(raw, 10);
-    if (!n || n < 1) return;
+    const n = Number(raw);
+    if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n) || n < 1) return;
+    u.hash='';
+    if(u.username || u.password)return;
+    if (!explicit.has(n) || a.closest('#entryPageNav,.article-inner-pager,.pagination,.pager')) explicit.set(n,u.href);
     if (!param) param = page ? 'page' : 'p';
     if (n > max) max = n;
   });
@@ -4265,8 +4335,13 @@ function buildPagerPlan(baseUrl, doc) {
   if (max < 2) return null;
   if (!param) param = 'p';
   const urls = [];
-  for (let n = 2; n <= max; n += 1) {
-    urls.push(baseKey + '?' + param + '=' + n);
+  const seed=new URL(location.href), current=state.crawl.articlePages.get(normalizeCrawlUrl(location.href)) || articleNumber(location.href,document);
+  seed.hash='';seed.searchParams.delete('p');seed.searchParams.delete('page');
+  for (let n = 1; n <= max; n += 1) {
+    if(n===current || n<=state.crawl.articleMax)continue;
+    const generated=new URL(seed.href);
+    if(n>1)generated.searchParams.set(param,String(n));
+    urls.push(explicit.get(n)||generated.href);
   }
   return { urls: urls, baseKey: baseKey, param: param, max: max };
 }
@@ -4577,17 +4652,21 @@ async function crawlFetch(url) {
       if (responseUrl!==url) recordLinkEdge(normalizeCrawlUrl(url),normalizeCrawlUrl(responseUrl),0);
     }
     if (crawlStopped()) return;
+    const article=state.crawl.mode==='pager' && route==='page';
+    const number=article ? registerArticle(responseUrl,doc,url) : null;
     const items = extractFromDocument(doc, 'crawl', responseUrl, viewerRoot);
     if (crawlStopped()) return;
     if (!items.length) {
       state.log.push('crawl', '0 items (strict body-only) ' + url);
     }
+    const before=state.items.list.length;
     addItems(items);
+    if(article)state.log.push('crawl','parsed '+computePageLabel(url)+' -> P'+number+' redirect='+(url!==responseUrl)+' candidates='+items.filter(Boolean).length+' added='+(state.items.list.length-before));
     if (crawlStopped()) return;
     if (state.crawl.mode === 'pager' && route==='page') {
       const plan = buildPagerPlan(responseUrl, doc);
       if (plan && plan.baseKey === state.crawl.pagerBase && plan.urls && plan.urls.length) {
-        enqueueCrawlLinks(plan.urls, true, responseUrl);
+        enqueueArticlePlan(plan,responseUrl);
         state.crawl.limit = Math.max(state.crawl.limit,
           Math.min(state.cfg.crawlArticleMaxPages || 30, state.crawl.visited.size + crawlQueueLength() + 2));
       }
@@ -4634,6 +4713,14 @@ function extractUrlsFromText(html, baseUrl) {
   return items;
 }
 
+// Protect planned requests before general link classification (a blog slug
+// such as /gallery/ can otherwise turn a pager URL into a viewer).
+function enqueueArticlePlan(plan,parent){
+  state.crawl.articleMax=plan.max;
+  for(const url of plan.urls)state.crawl.contentRoutes.set(normalizeCrawlUrl(url),'page');
+  enqueueCrawlLinks(plan.urls,true,parent);
+}
+
 async function startCrawl() {
   if (!isRunCurrent() || state.crawl.started) return;
   state.crawl.started = true;
@@ -4662,7 +4749,10 @@ async function startCrawl() {
     state.crawl.mode = 'pager';
     state.crawl.pagerBase = plan.baseKey;
     state.crawl.pagerParam = plan.param;
-    enqueueCrawlLinks(plan.urls, true);
+    const first=registerArticle(location.href,document);
+    state.log.push('crawl','initial P'+first+' plan='+plan.max);
+    state.items.orderDirty=true;
+    enqueueArticlePlan(plan);
     const details={};
     const links=collectCrawlLinks(document,location.href,details);
     wrappedViewerCount=details.wrappedViewerCount||0;
@@ -4725,6 +4815,11 @@ function pumpStep() {
   }
   if (state.crawl.inFlight === 0 && !state.crawl.cssPending && (blocked || crawlQueueLength() === 0 || state.crawl.visited.size >= state.crawl.limit)) {
     state.crawl.done = true;
+    if(state.crawl.articleMax){
+      const parsed=new Set(state.crawl.articlePages.values()),missing=[];
+      for(let n=1;n<=state.crawl.articleMax;n++)if(!parsed.has(n))missing.push(n);
+      state.log.push('crawl','not parsed='+ (missing.join(',')||'none'));
+    }
     if (state.ui.stopBtn) state.ui.stopBtn.classList.remove('danger');
     updateProgress('idle', 'done');
     state.log.push('crawl', 'done reserved=' + state.crawl.visited.size + ' submitted=' + state.crawl.submitted + ' cssSubmitted=' + state.crawl.cssSubmitted + ' inFlight=' + state.crawl.inFlight + ' limit=' + state.crawl.limit + ' errors=' + state.items.errorCount);
