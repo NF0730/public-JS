@@ -12,7 +12,7 @@ javascript:(function launchImgView(){
  * dormant acquisition paths, Safari fallbacks and acceptance tests.
  */
 const SCRIPT_NAME = 'img view b64';
-const SCRIPT_REV = '4.00.00-beta.25';
+const SCRIPT_REV = '4.00.00-beta.26';
 const IMAGE_ATTR={width:'width',height:'height',sizes:'sizes',original:'data-original',lazy:'data-lazy',data:'data-src',set:'srcset',lazySet:'data-srcset',src:'src'};
 const SOURCE_ATTR={sizes:IMAGE_ATTR.sizes,type:'type',media:'media',set:IMAGE_ATTR.set,lazySet:IMAGE_ATTR.lazySet,src:IMAGE_ATTR.src};
 const BLANK_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
@@ -3459,7 +3459,16 @@ async function collectInitial() {
   perfCount('collect.dom.items', state.items.list.length - beforeDom);
   state.log.push('collect', 'dom +' + (state.items.list.length - beforeDom) + ' total=' + state.items.list.length);
 
-  if (state.items.list.length < state.cfg.bgMinItems) {
+  // Remote arrivals (including merges) must not spend the live page's
+  // lazy/background allowance or suppress its stylesheet rescue.
+  const local=state.items.list.length<state.cfg.bgMinItems ? new Set(state.items.list) : null;
+  if (local) {
+    // The DOM prefix is committed. Start the same bounded crawl now;
+    // lazy scrolling is a discovery source, not a publication fence.
+    setupMutationObserver();
+    state.localScan=local;
+    if(!isMediaDocument(document))await startCrawl();
+    if(!isRunCurrent())return;
     await unlockLazy();
     if (!isRunCurrent()) return;
     updateProgress('scan', 'lazy');
@@ -3469,14 +3478,14 @@ async function collectInitial() {
     state.log.push('collect', 'lazy +' + (state.items.list.length - beforeLazy) + ' total=' + state.items.list.length);
   }
 
-  if (state.items.list.length < state.cfg.bgMinItems) {
+  if (local && local.size < state.cfg.bgMinItems) {
     updateProgress('scan', 'bg');
     const beforeBg = state.items.list.length;
     addItems(extractBackgrounds());
     perfCount('collect.bg.items', state.items.list.length - beforeBg);
     state.log.push('collect', 'bg +' + (state.items.list.length - beforeBg) + ' total=' + state.items.list.length);
   }
-  if(!state.items.list.some(it=>!it.__failed && !it.__hashDup && !isSourceSuppressed(it) &&
+  if(!(local ? Array.from(local) : state.items.list).some(it=>!it.__failed && !it.__hashDup && !isSourceSuppressed(it) &&
       !(state.cfg.hiddenHide && (it.__allHidden || it.__autoHidden)) && !(state.cfg.noiseHide && it.__isNoise))){
     const before=state.items.list.length;
     addItems(extractBackgrounds(true));
@@ -3893,6 +3902,7 @@ function adoptItem(item, tally) {
   const key = item.dedupKey || item.url;
   if(tally)tally.accepted++;
   const existing = state.groupBest.get(key) || (item.kind === 'img' && (item.renditionAliases || []).map(u=>canonicalMediaKey(u,'img')).map(k=>state.groupBest.get(k)).find(it=>it && it.kind==='img'));
+  if(state.localScan && item.source!=='crawl')state.localScan.add(existing || item);
   if (existing && existing.kind === 'img' && item.kind === 'img') {
     for (const k of [key].concat((item.renditionAliases || []).map(u=>canonicalMediaKey(u,'img')))) {
       if (k && !state.groupBest.has(k)) state.groupBest.set(k,existing);
@@ -4275,6 +4285,12 @@ function collectCrawlLinksFromDocument(doc, baseUrl, details, anchors) {
       }
       if(!c.viewers.has(key)){
         if(c.viewers.size>=cfg.crawlArticleViewers || key.length>4096){
+          if(state.initialPending && doc===document){
+            // An unchanged refusal in both root passes is one event.
+            const rejected=c.initialRefusals || (c.initialRefusals=new WeakMap());
+            if(rejected.get(a)===key){list.pop();return;}
+            rejected.set(a,key);
+          }
           c.drops.viewer++;
           if(c.refused.length<8)c.refused.push((key.length>4096?'URL length':'viewer cap')+' '+key.slice(0,512));
           list.pop();return;
@@ -4437,9 +4453,9 @@ function isMediaDocument(doc) {
   return false;
 }
 
-function countImageCandidates() {
+function countImageCandidates(items=state.items.list) {
   let count = 0;
-  state.items.list.forEach(function(it) {
+  items.forEach(function(it) {
     if (it.kind !== 'img') return;
     if (state.cfg.noiseHide && it.__isNoise) return;
     if (it.__hashDup) return;
@@ -4889,6 +4905,15 @@ function beginArticle(plan){
   enqueueArticlePlan(plan);
 }
 
+function enqueueRootLinks(links,priority){
+  if(state.crawl.mode==='pager'){
+    enqueueCrawlLinks(links.filter(u=>state.crawl.contentRoutes.get(normalizeCrawlUrl(u))!=='page'));
+  }else{
+    enqueueCrawlLinks(priority || [],true);
+    enqueueCrawlLinks(links);
+  }
+}
+
 async function startCrawl() {
   if (!isRunCurrent() || state.crawl.started) return;
   state.crawl.started = true;
@@ -4919,16 +4944,10 @@ async function startCrawl() {
   const plan = bootstrap ? bootstrap.pagerPlan : buildPagerPlan(location.href, document);
   if (plan && plan.urls && plan.urls.length) {
     beginArticle(plan);
-    const details={};
-    const links=collectCrawlLinks(document,location.href,details);
-    enqueueCrawlLinks(links.filter(u=>state.crawl.contentRoutes.get(normalizeCrawlUrl(u))!=='page'));
-  } else {
-    const details = {};
-    const links = bootstrap ? bootstrap.links : collectCrawlLinks(document, location.href, details);
-    const priority = bootstrap ? bootstrap.priorityLinks : details.priorityLinks;
-    enqueueCrawlLinks(priority || [], true);
-    enqueueCrawlLinks(links);
   }
+  const details={};
+  const links=bootstrap && state.crawl.mode!=='pager' ? bootstrap.links : collectCrawlLinks(document,location.href,details);
+  enqueueRootLinks(links,bootstrap ? bootstrap.priorityLinks : details.priorityLinks);
   state.crawl.limit = state.cfg.crawlBaseLimit + (state.crawl.allowUserBoost ? state.cfg.crawlBoost : 0);
   perfGauge('crawl.queue', crawlQueueLength());
   state.log.push('crawl', 'start mode=' + (state.crawl.mode || 'normal') + ' queue=' + crawlQueueLength() + ' generalLimit=' + state.crawl.limit + ' visited=' + state.crawl.visited.size + ' inFlight=' + state.crawl.inFlight + ' errors=' + state.items.errorCount);
@@ -4978,6 +4997,9 @@ function pumpStep() {
     });
   }
   if (state.crawl.stop) return;
+  // An early drain is provisional: unlockLazy can still introduce links,
+  // and the normal initial-page boost decision has not yet run.
+  if (state.localScan) return;
   if (!blocked && !state.crawl.boostedAuto && c.explored >= state.cfg.crawlBaseLimit) {
     const mediaCount = countMediaCandidates();
     if (mediaCount < state.cfg.htmlMinItems) {
@@ -11476,6 +11498,8 @@ async function main() {
     bindVisibilityHandlers();
 
     await collectInitial();
+    const local=state.localScan;
+    state.localScan=null;
     if (!isRunCurrent()) return;
     preconnect();
     state.log.push('collect', 'done total=' + state.items.list.length);
@@ -11485,12 +11509,12 @@ async function main() {
     startWatchdog();
 
     const needByCount = state.items.list.length < state.cfg.htmlMinItems;
-    const crawlBootstrap = state.cfg.crawlBootstrapCollect
+    const crawlBootstrap = state.crawl.started || state.cfg.crawlBootstrapCollect
       ? collectCrawlBootstrap(document, location.href)
       : null;
-    if (crawlBootstrap) state.crawl.bootstrap = crawlBootstrap;
+    if (crawlBootstrap && !state.crawl.started) state.crawl.bootstrap = crawlBootstrap;
     const linkDetails = {};
-    const imgCount = countImageCandidates();
+    const imgCount = countImageCandidates(local || state.items.list);
     const linkCandidates = crawlBootstrap
       ? crawlBootstrap.links
       : collectCrawlLinksFromDocument(document, location.href, linkDetails);
@@ -11512,11 +11536,21 @@ async function main() {
     );
     if (shouldPreBoost) {
       state.crawl.allowUserBoost = true;
+      if(state.crawl.started)state.crawl.limit=Math.max(state.crawl.limit,state.cfg.crawlBaseLimit+state.cfg.crawlBoost);
       updateChipUI();
       state.log.push('crawl', 'pre-boost links=' + linkCandidates.length + ' bodyLinks=' + bodyLinks + ' img=' + imgCount + ' limit=' + (state.cfg.crawlBaseLimit + state.cfg.crawlBoost));
     }
-    if (!mediaDoc && (needByCount || lightCrawl || imgCount < 12 || (pagerPlan && pagerPlan.urls && pagerPlan.urls.length))) {
-      const delay = needByCount ? 0 : 120;
+    if (state.crawl.started) {
+      // Reconcile the complete live root with initial-page privileges,
+      // never reset ownership, visited URLs, slots or reservation limits.
+      if(pagerPlan?.urls.length){
+        if(state.crawl.mode==='pager')extendArticlePlan(document,location.href);
+        else beginArticle(pagerPlan);
+      }
+      enqueueRootLinks(linkCandidates,crawlBootstrap.priorityLinks);
+      pumpCrawl();
+    } else if (!mediaDoc && (needByCount || lightCrawl || imgCount < 12 || (pagerPlan && pagerPlan.urls && pagerPlan.urls.length))) {
+      const delay = needByCount || hasLinks || pagerPlan?.urls.length ? 0 : 120;
       state.log.push('crawl', 'trigger need=' + needByCount + ' links=' + linkCandidates.length + ' bodyLinks=' + bodyLinks + ' img=' + imgCount + ' pager=' + (pagerPlan && pagerPlan.urls ? pagerPlan.urls.length : 0));
       if (state.crawl.timer) clearTimeout(state.crawl.timer);
       state.crawl.timer = setTimeout(function() {
@@ -11533,6 +11567,8 @@ async function main() {
   } catch (e) {
     disposeRun('main', e);
   } finally {
+    state.localScan=null;
+    state.crawl.initialRefusals=null;
     state.initialPending = false;
     maybeFinalize();
   }
