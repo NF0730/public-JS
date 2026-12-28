@@ -12,7 +12,7 @@ javascript:(function launchImgView(){
  * dormant acquisition paths, Safari fallbacks and acceptance tests.
  */
 const SCRIPT_NAME = 'img view b64';
-const SCRIPT_REV = '4.00.00-beta.23';
+const SCRIPT_REV = '4.00.00-beta.24';
 const IMAGE_ATTR={width:'width',height:'height',sizes:'sizes',original:'data-original',lazy:'data-lazy',data:'data-src',set:'srcset',lazySet:'data-srcset',src:'src'};
 const SOURCE_ATTR={sizes:IMAGE_ATTR.sizes,type:'type',media:'media',set:IMAGE_ATTR.set,lazySet:IMAGE_ATTR.lazySet,src:IMAGE_ATTR.src};
 const BLANK_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
@@ -178,7 +178,8 @@ const state = {
     queueDedup: new Set(),
     queuePriority: new Set(),
     pageOrder: new Map(),
-    articlePages:new Map(), articleMax:0,
+    articlePages:new Map(), articleMax:0, inferred:new Map(),
+    outcomes:new Map(), drops:{queue:0,routes:0,document:0,pager:0},
     contentRoutes: new Map(),
     linkSlots: new Map(),
     linkEdges: new Map(),
@@ -1155,6 +1156,7 @@ function initLogger() {
   };
   state.log.copy = async function() {
     const ts = new Date().toISOString();
+    syncMediaOrder();
     const stats = collectVisibilityStats(80);
     const visible = stats.visible;
     const hidden = Math.max(0, state.items.list.length - visible);
@@ -1164,6 +1166,8 @@ function initLogger() {
       'time: ' + ts,
       'href: ' + location.href,
       'host: ' + location.hostname,
+      'version: ' + SCRIPT_REV,
+      'crawl: ' + crawlStatus(),
       'items: ' + state.items.list.length,
       'visible: ' + visible,
       'hidden: ' + hidden,
@@ -1187,10 +1191,14 @@ function initLogger() {
       '[log]',
       ring,
       '',
+      '[crawl routes: request -> result; pending is not parsed]',
+      ...Array.from(state.crawl.outcomes,([url,result])=>url+' -> '+result),
+      ...state.crawl.queue.slice(state.crawl.queueHead).map(url=>'pending '+url),
+      '',
       '[hidden reason counts]',
       reasonText,
       '',
-      '[visible items]',
+      '[visible items: grid order, first 60]',
       listText,
       '',
       '[hidden items]',
@@ -1232,6 +1240,7 @@ function abortAll(reason) {
   state.abort.aborted = true;
   state.abort.reason = reason || 'abort';
   const c = state.crawl;
+  if(reason==='user')state.log.push?.('crawl','stop '+crawlStatus());
   c.stop = true;
   clearTimeout(c.timer);
   c.timer = 0;
@@ -2874,7 +2883,7 @@ function refreshArticleSources(it,slots){
   };
   include(it);
   if(it.__visualGroup && !it.__hashDup)for(const e of it.__visualGroup)if(e.item.__hashDup)include(e.item);
-  const order=displayOrder(it), primary=order.__inner?.__orderPage || order.__orderPage;
+  const order=displayOrder(it.__visualOrder || it), primary=order.__inner?.__orderPage || order.__orderPage;
   it.pageUrl=primary;
   it.mediaPages=[...media].sort();
   it.articleSources=[...sources].sort((a,b)=>(pages.get(a)||Infinity)-(pages.get(b)||Infinity)||a.localeCompare(b));
@@ -3057,7 +3066,7 @@ function extractFromDocument(doc, source, baseUrl, viewerRoot, slice) {
     const scope = scopeInfo.scope;
     const origHidden = isOriginallyHidden(a, hiddenCache);
     // A newly inserted copy of an already accepted viewer link affects
-    // placement only. Mutation rescans never expand the crawl queue.
+    // placement. New targets are admitted separately after the mutation batch.
     if (a.ownerDocument===document && state.crawl.linkSlots.size && scope==='body') {
       const key=normalizeCrawlUrl(concreteHref);
       if (state.crawl.linkSlots.has(key) && !inSecondaryContent(a) && !origHidden) {
@@ -3868,11 +3877,12 @@ function mergeBest(target, candidate) {
   return target;
 }
 
-function adoptItem(item) {
+function adoptItem(item, tally) {
   if (!item) return null;
   if (item.kind==='img' && isExcludedLiveImage(item.requestUrl)) return null;
   if (!passesSize(item) && item.kind !== 'embed') return null;
   const key = item.dedupKey || item.url;
+  if(tally)tally.accepted++;
   const existing = state.groupBest.get(key) || (item.kind === 'img' && (item.renditionAliases || []).map(u=>canonicalMediaKey(u,'img')).map(k=>state.groupBest.get(k)).find(it=>it && it.kind==='img'));
   if (existing && existing.kind === 'img' && item.kind === 'img') {
     for (const k of [key].concat((item.renditionAliases || []).map(u=>canonicalMediaKey(u,'img')))) {
@@ -4019,12 +4029,12 @@ function adoptItem(item) {
   return item;
 }
 
-function addItems(list) {
+function addItems(list, tally) {
   reconcileLiveImageVisibility();
   if (!list || !list.length) return;
   let changed = false;
   list.forEach(function(item) {
-    const adopted = adoptItem(item);
+    const adopted = adoptItem(item, tally);
     if(adopted && r5Phase.get(adopted)==='published')scheduleApplyFilterSort('merge');
     if (adopted && !adopted.__failed && !['waiting','published'].includes(r5Phase.get(adopted))) {
       changed = true;
@@ -4146,9 +4156,10 @@ function enqueueCrawlLinks(urls, priority, parent) {
       continue;
     }
     if (crawlQueueLength() + promoted.length >= maxQ) {
-      if (!priority) break;
+      if (!priority) {state.crawl.drops.queue++;continue;}
       let evict = q.length - 1;
       while (evict >= head && state.crawl.queuePriority.has(q[evict])) evict--;
+      state.crawl.drops.queue++;
       if (evict < head) continue; // never evict a pending priority link
       const removed = q.splice(evict, 1)[0];
       if (!state.crawl.visited.has(removed)) { state.crawl.queueDedup.delete(removed); state.crawl.pageOrder.delete(removed); }
@@ -4166,7 +4177,7 @@ function enqueueCrawlLinks(urls, priority, parent) {
   perfGauge('crawl.queue', crawlQueueLength());
 }
 
-function collectCrawlLinksFromDocument(doc, baseUrl, details) {
+function collectCrawlLinksFromDocument(doc, baseUrl, details, anchors) {
   const linkScanStartedAt = perfStart('crawl.linkScan');
   perfCount('crawl.linkScan.document');
   const cfg = state.cfg;
@@ -4199,7 +4210,7 @@ function collectCrawlLinksFromDocument(doc, baseUrl, details) {
   const scopePass=new WeakMap();
   const parentKind=routes.get(currentKey)||'page';
   const orderCache=new WeakMap();
-  const links = Array.from(doc.querySelectorAll('link[rel~="next"][href],link[rel~="prev"][href],a[href]'));
+  const links = anchors || Array.from(doc.querySelectorAll('link[rel~="next"][href],link[rel~="prev"][href],a[href]'));
   links.forEach(function(a) {
     const href=a.getAttribute('href');
     if(!href || href.startsWith('#') || inSecondaryContent(a))return;
@@ -4218,7 +4229,7 @@ function collectCrawlLinksFromDocument(doc, baseUrl, details) {
     pushCandidate(list,href);
     if(list.length===before)return;
     const key=normalizeCrawlUrl(list[list.length-1]);
-    if(routes.size>=state.cfg.crawlMaxQueue+state.cfg.crawlBoostLimit && !routes.has(key)){list.pop();return;}
+    if(routes.size>=state.cfg.crawlMaxQueue+state.cfg.crawlBoostLimit && !routes.has(key)){state.crawl.drops.routes++;list.pop();return;}
     const old=routes.get(key);
     if(old==='page' && kind!=='page')return;
     const route=kind==='page'?(parentKind==='page'?'page':'gallery'):kind;
@@ -4331,19 +4342,27 @@ function buildPagerPlan(baseUrl, doc) {
     if (current >= 1 && current <= total && total > max) max = total;
   }
   if (max > 1 && !param) param = 'p';
-  if (max > cap) max = cap;
+  if (max > cap) {state.crawl.drops.pager=Math.max(state.crawl.drops.pager,max-cap);max=cap;}
   if (max < 2) return null;
   if (!param) param = 'p';
-  const urls = [];
+  const urls = [], inferred=new Map(), corrected=[];
   const seed=new URL(location.href), current=state.crawl.articlePages.get(normalizeCrawlUrl(location.href)) || articleNumber(location.href,document);
   seed.hash='';seed.searchParams.delete('p');seed.searchParams.delete('page');
   for (let n = 1; n <= max; n += 1) {
-    if(n===current || n<=state.crawl.articleMax)continue;
+    if(n===current)continue;
+    // The numerical frontier is not proof that a URL was observed. A
+    // later explicit link may carry required query data absent from a guess.
+    if(n<=state.crawl.articleMax){
+      const guess=state.crawl.inferred.get(n), actual=explicit.get(n);
+      if(guess && actual && guess!==actual){urls.push(actual);corrected.push(n);}
+      continue;
+    }
     const generated=new URL(seed.href);
     if(n>1)generated.searchParams.set(param,String(n));
+    if(!explicit.has(n))inferred.set(n,generated.href);
     urls.push(explicit.get(n)||generated.href);
   }
-  return { urls: urls, baseKey: baseKey, param: param, max: max };
+  return { urls, baseKey, param, max, inferred, corrected };
 }
 
 function isMediaDocument(doc) {
@@ -4549,6 +4568,7 @@ async function readResponseTextLimited(job, maxChars, maxBytes, css=false) {
 }
 
 function logIncomplete(job, result) {
+  job.outcome='skip '+result.kind+' '+(result.reason||'');
   state.log.push('crawl', 'skip ' + result.kind + ' ' + (result.reason || '') + ' ' + job.url);
 }
 
@@ -4586,7 +4606,7 @@ function qualifyImageViewer(doc,page,kind) {
 
 async function crawlFetch(url) {
   if (!isRunCurrent()) return;
-  if (state.cfg.crawlPreferSameOriginOnly && !isSameOriginUrl(url)) return;
+  if (state.cfg.crawlPreferSameOriginOnly && !isSameOriginUrl(url)) {state.crawl.outcomes.set(url,'skip origin');return;}
   // Controller creation precedes the first await and slot publication. Close
   // admission synchronously on failure: a rejected promise alone would let
   // the pump reserve the remaining queue and announce success first.
@@ -4594,6 +4614,16 @@ async function crawlFetch(url) {
   try { controller = makeController(); }
   catch (e) { disposeRun('controller', e); return; }
   const job = {url,controller};
+  const c=state.crawl, routeKey=normalizeCrawlUrl(url), requestedRoute=c.contentRoutes.get(routeKey)||'page';
+  c.outcomes.set(url,'active');
+  function accept(items,kind){
+    const before=state.items.list.length,tally={accepted:0};
+    addItems(items,tally);
+    const added=state.items.list.length-before;
+    job.accepted=true;
+    job.outcome=kind+' candidates='+items.length+' added='+added+' merged='+(tally.accepted-added)+' excluded='+(items.length-tally.accepted);
+    return job.outcome;
+  }
   const crawlStopped = () => controller.signal.aborted || !isRunCurrent();
   const token = ++state.crawl.token;
   let timer, crawlRequestStartedAt;
@@ -4609,19 +4639,19 @@ async function crawlFetch(url) {
     if (!res.ok) { logIncomplete(job,{kind:'http',reason:res.status}); return; }
     const responseUrl = res.url || url;
     if (state.cfg.crawlPreferSameOriginOnly ? new URL(responseUrl).origin !== location.origin : !sameSite(responseUrl)) {
-      state.log.push('crawl', 'skip redirected out of scope ' + url);
+      job.outcome='skip redirected out of scope';state.log.push('crawl', 'skip redirected out of scope ' + url);
       return;
     }
     if (state.crawl.mode === 'pager' && state.crawl.pagerBase && (state.crawl.contentRoutes.get(normalizeCrawlUrl(url))||'page')==='page') {
       const response = new URL(responseUrl);
       if (response.origin + response.pathname !== state.crawl.pagerBase) {
-        state.log.push('crawl', 'skip redirect outside article ' + url);
+        job.outcome='skip redirect outside article';state.log.push('crawl', 'skip redirect outside article ' + url);
         return;
       }
     }
     if (responseUrl !== url) {
       const alias=normalizeCrawlUrl(responseUrl);
-      state.crawl.queueDedup.add(alias);
+      job.alias=alias;
       if (!state.crawl.pageOrder.has(alias)) state.crawl.pageOrder.set(alias,pageOrderRank(url));
     }
     const contentType = (res.headers && typeof res.headers.get === 'function')
@@ -4629,13 +4659,13 @@ async function crawlFetch(url) {
       : '';
     const route=state.crawl.contentRoutes.get(normalizeCrawlUrl(url))||'page';
     if (route!=='page' && /^image\/(?:jpeg|png|gif|webp|avif|bmp)(?:;|$)/i.test(contentType)) {
-      if(!crawlStopped())addItems([makeItem('img',responseUrl,{scope:'body',source:'crawl',directImageLink:true},url)]);
+      if(!crawlStopped())accept([makeItem('img',responseUrl,{scope:'body',source:'crawl',directImageLink:true},url)],'direct');
       return;
     }
     // Direct image metadata above does not depend on document completeness.
     if (res.status === 206) { logIncomplete(job,{kind:'http',reason:206}); return; }
     if (!isHtmlLikeContentType(contentType)) {
-      state.log.push('crawl', 'skip non-html ' + url + ' ct=' + (contentType || 'none'));
+      job.outcome='skip non-html';state.log.push('crawl', 'skip non-html ' + url + ' ct=' + (contentType || 'none'));
       return;
     }
     const result = await readResponseTextLimited(job, state.cfg.maxHtmlChars || 300000,
@@ -4646,7 +4676,7 @@ async function crawlFetch(url) {
     if (crawlStopped()) return;
     const doc = new DOMParser().parseFromString(result.text, 'text/html');
     const viewerRoot=route==='page'?null:qualifyImageViewer(doc,responseUrl,route);
-    if(route!=='page' && !viewerRoot){state.log.push('crawl','skip non-viewer '+url);return;}
+    if(route!=='page' && !viewerRoot){job.outcome='skip non-viewer';state.log.push('crawl','skip non-viewer '+url);return;}
     if(route!=='page' && state.crawl.contentRoutes.get(normalizeCrawlUrl(responseUrl))!=='page'){
       state.crawl.contentRoutes.set(normalizeCrawlUrl(responseUrl),'gallery');
       if (responseUrl!==url) recordLinkEdge(normalizeCrawlUrl(url),normalizeCrawlUrl(responseUrl),0);
@@ -4659,32 +4689,21 @@ async function crawlFetch(url) {
     if (!items.length) {
       state.log.push('crawl', '0 items (strict body-only) ' + url);
     }
-    const before=state.items.list.length;
-    addItems(items);
-    if(article)state.log.push('crawl','parsed '+computePageLabel(url)+' -> P'+number+' redirect='+(url!==responseUrl)+' candidates='+items.filter(Boolean).length+' added='+(state.items.list.length-before));
+    const summary=accept(items,article?'P'+number:'parsed');
+    if(article)state.log.push('crawl','parsed '+computePageLabel(url)+' -> '+summary+' redirect='+(url!==responseUrl));
     if (crawlStopped()) return;
-    if (state.crawl.mode === 'pager' && route==='page') {
-      const plan = buildPagerPlan(responseUrl, doc);
-      if (plan && plan.baseKey === state.crawl.pagerBase && plan.urls && plan.urls.length) {
-        enqueueArticlePlan(plan,responseUrl);
-        state.crawl.limit = Math.max(state.crawl.limit,
-          Math.min(state.cfg.crawlArticleMaxPages || 30, state.crawl.visited.size + crawlQueueLength() + 2));
-      }
-      const extra=collectCrawlLinksFromDocument(doc,responseUrl,{}).filter(u=>state.crawl.contentRoutes.get(normalizeCrawlUrl(u))!=='page');
-      enqueueCrawlLinks(extra.slice(0,state.cfg.crawlMaxNewLinksPerDoc),false,responseUrl);
-    } else {
-      const details = {};
-      const more = collectCrawlLinksFromDocument(doc, responseUrl, details).slice(0, state.cfg.crawlMaxNewLinksPerDoc);
-      const priorityKeys = new Set((details.priorityLinks || []).map(normalizeCrawlUrl));
-      enqueueCrawlLinks(more.filter(function(u) { return priorityKeys.has(normalizeCrawlUrl(u)); }), true, responseUrl);
-      enqueueCrawlLinks(more.filter(function(u) { return !priorityKeys.has(normalizeCrawlUrl(u)); }), false, responseUrl);
-    }
+    if(article)extendArticlePlan(doc,responseUrl);
+    enqueueDescendants(doc,responseUrl,article);
     updateProgress('crawl', token);
   } catch (e) {
+    job.outcome=controller.signal.aborted?'aborted':'fetch error';
     if (controller.signal && controller.signal.aborted) perfCount('crawl.request.abort');
     else perfCount('crawl.request.error');
     state.log.push('crawl', (controller.signal.aborted ? 'aborted ' : 'fetch error ') + url + ': ' + e);
   } finally {
+    // A redirect that failed validation must not poison a later real link.
+    if(job.alias && job.accepted && (!c.contentRoutes.has(job.alias) || c.contentRoutes.get(job.alias)===c.contentRoutes.get(routeKey)))c.queueDedup.add(job.alias);
+    c.outcomes.set(url,requestedRoute+' '+(job.outcome||'aborted')+(job.alias?' final='+job.alias:''));
     try { await releaseBody(job); }
     finally {
       clearTimeout(timer);
@@ -4716,9 +4735,95 @@ function extractUrlsFromText(html, baseUrl) {
 // Protect planned requests before general link classification (a blog slug
 // such as /gallery/ can otherwise turn a pager URL into a viewer).
 function enqueueArticlePlan(plan,parent){
-  state.crawl.articleMax=plan.max;
+  state.crawl.articleMax=Math.max(state.crawl.articleMax,plan.max);
+  for(const [n,url] of plan.inferred)state.crawl.inferred.set(n,url);
+  for(const n of plan.corrected){
+    const c=state.crawl, guess=c.inferred.get(n);
+    c.inferred.delete(n);
+    // Supersede unstarted guesses without spending a second reservation.
+    const pos=c.queue.indexOf(guess,c.queueHead);
+    if(pos>=0){
+      c.queue.splice(pos,1);c.queueDedup.delete(guess);c.queuePriority.delete(guess);
+      c.pageOrder.delete(guess);
+    }
+    state.log.push('crawl','explicit P'+n+(pos>=0?' replaces pending guess':' after guess'));
+  }
   for(const url of plan.urls)state.crawl.contentRoutes.set(normalizeCrawlUrl(url),'page');
   enqueueCrawlLinks(plan.urls,true,parent);
+}
+
+function extendArticlePlan(doc,page){
+  const plan=buildPagerPlan(page,doc);
+  if(plan && plan.baseKey===state.crawl.pagerBase && plan.urls.length)enqueueArticlePlan(plan,page);
+}
+
+function enqueueDescendants(doc,page,article,anchors){
+  const details={}, c=state.crawl;
+  const links=collectCrawlLinksFromDocument(doc,page,details,anchors);
+  const priority=new Set(details.priorityLinks.map(normalizeCrawlUrl));
+  const urgent=[],normal=[];
+  let fresh=0;
+  for(const url of links){
+    const key=normalizeCrawlUrl(url);
+    if(article && c.contentRoutes.get(key)==='page')continue;
+    // Slot/source evidence was recorded even for repeated destinations.
+    if(c.visited.has(key))continue;
+    if(!c.queueDedup.has(key) && ++fresh>state.cfg.crawlMaxNewLinksPerDoc){c.drops.document++;continue;}
+    (!article && priority.has(key)?urgent:normal).push(url);
+  }
+  enqueueCrawlLinks(urgent,true,page);
+  enqueueCrawlLinks(normal,false,page);
+}
+
+function crawlStatus(){
+  const c=state.crawl, left=crawlQueueLength();
+  const phase=c.stop?'stopped':!c.done?'running':left && c.admission?'blocked':left?'limit':'drained';
+  return phase+' pending='+left+' active='+c.inFlight+' reserved='+c.visited.size+' limit='+c.limit+' drops='+JSON.stringify(c.drops);
+}
+
+// The same live generation can receive new body links after the first
+// drain, just as with a manual boost. Do not reset reservations or notify
+// payload completion twice. Never run scripts in detached documents.
+function discoverLateLinks(roots){
+  const c=state.crawl;
+  if(!isRunCurrent() || c.stop || (!c.started && !c.done))return;
+  const anchors=[];
+  for(const root of roots || [document])for(const a of queryAllIncludingRoot(root,'a[href]')){
+    if(a.isConnected && a.ownerDocument===document)anchors.push(a);
+  }
+  if(!anchors.length)return;
+  if(!c.started){
+    if(!isMediaDocument(document) && (collectCrawlLinksFromDocument(document,location.href,{},anchors).length || buildPagerPlan(location.href,document))){
+      c.done=false;
+      startCrawl().catch(e=>disposeRun('late-start',e));
+    }
+    return;
+  }
+  if(isLivedoorArticle(location.href) && anchors.some(a=>/[?&](?:p|page)=\d/.test(a.href))){
+    if(c.mode==='pager')extendArticlePlan(document,location.href);
+    else {
+      const plan=buildPagerPlan(location.href,document);
+      if(plan?.urls.length)beginArticle(plan);
+    }
+  }
+  enqueueDescendants(document,location.href,c.mode==='pager',anchors);
+  if(!crawlQueueLength())return;
+  if(c.done && c.visited.size>=Math.max(c.limit,state.cfg.crawlBoostLimit)){
+    state.log.push('crawl','late '+crawlStatus());updateInfo();return;
+  }
+  c.done=false;
+  state.ui.stopBtn?.classList.add('danger');
+  state.log.push('crawl','late '+crawlStatus());
+  pumpCrawl();
+}
+
+function beginArticle(plan){
+  const c=state.crawl;
+  c.mode='pager';c.pagerBase=plan.baseKey;c.pagerParam=plan.param;
+  const first=registerArticle(location.href,document);
+  state.log.push('crawl','initial P'+first+' plan='+plan.max);
+  state.items.orderDirty=true;
+  enqueueArticlePlan(plan);
 }
 
 async function startCrawl() {
@@ -4746,13 +4851,7 @@ async function startCrawl() {
   if (bootstrap) perfCount('crawl.bootstrap.reuse');
   const plan = bootstrap ? bootstrap.pagerPlan : buildPagerPlan(location.href, document);
   if (plan && plan.urls && plan.urls.length) {
-    state.crawl.mode = 'pager';
-    state.crawl.pagerBase = plan.baseKey;
-    state.crawl.pagerParam = plan.param;
-    const first=registerArticle(location.href,document);
-    state.log.push('crawl','initial P'+first+' plan='+plan.max);
-    state.items.orderDirty=true;
-    enqueueArticlePlan(plan);
+    beginArticle(plan);
     const details={};
     const links=collectCrawlLinks(document,location.href,details);
     wrappedViewerCount=details.wrappedViewerCount||0;
@@ -4786,7 +4885,14 @@ function pumpStep() {
   }
   let blocked = false;
   while (!state.crawl.stop && state.crawl.inFlight < state.cfg.crawlConcurrent && crawlQueueLength()) {
-    if (state.crawl.visited.size >= state.crawl.limit) break;
+    if (state.crawl.visited.size >= state.crawl.limit) {
+      // Rich pages can reach htmlMinItems on direct media alone. That
+      // threshold says nothing about unvisited viewer or pager targets.
+      const c=state.crawl;
+      if(c.limit>=state.cfg.crawlBoostLimit || (!c.articleMax && !c.linkSlots.size))break;
+      c.limit=state.cfg.crawlBoostLimit;
+      state.log.push('crawl','coverage extension '+crawlStatus());
+    }
     // Let an active application job repump. Never wait on detached debt.
     if (!capacity('html',false,!state.crawl.inFlight)) { blocked = true; break; }
     const url = popCrawlQueue();
@@ -4821,8 +4927,9 @@ function pumpStep() {
       state.log.push('crawl','not parsed='+ (missing.join(',')||'none'));
     }
     if (state.ui.stopBtn) state.ui.stopBtn.classList.remove('danger');
+    if(crawlQueueLength())updateInfo();
     updateProgress('idle', 'done');
-    state.log.push('crawl', 'done reserved=' + state.crawl.visited.size + ' submitted=' + state.crawl.submitted + ' cssSubmitted=' + state.crawl.cssSubmitted + ' inFlight=' + state.crawl.inFlight + ' limit=' + state.crawl.limit + ' errors=' + state.items.errorCount);
+    state.log.push('crawl', 'done reserved=' + state.crawl.visited.size + ' submitted=' + state.crawl.submitted + ' cssSubmitted=' + state.crawl.cssSubmitted + ' inFlight=' + state.crawl.inFlight + ' limit=' + state.crawl.limit + ' errors=' + state.items.errorCount+' '+crawlStatus());
     maybeFinalize();
   }
 }
@@ -10290,10 +10397,10 @@ function getVisibleCount() {
 
 function getVisibleItems(limit) {
   const out = [];
-  for (const it of state.items.list) {
+  for (const it of vg.visible) {
     if (out.length >= limit) break;
     if (!isItemVisible(it)) continue;
-    out.push(getItemLogUrl(it));
+    out.push(getItemLogUrl(it) + (it.articleSources ? ' | '+it.pageLabel+' via '+it.mediaPages.join(', ') : ''));
   }
   return out;
 }
@@ -10331,9 +10438,10 @@ function updateInfo() {
     const stats = collectVisibilityStats(0);
     const visible = stats.visible;
     const reasonText = formatHideReasonCounts(stats.counts, 4);
-    const warning = state.crawl.admission ? `通信受付制限あり (${state.crawl.admission}) / ` : '';
+    const pending=state.crawl.done && !state.crawl.stop && crawlQueueLength();
+    const warning = state.crawl.admission ? `通信受付制限あり (${state.crawl.admission}) / ` : pending ? `巡回上限・残り${pending} / ` : '';
     const scope = state.ui.filterButtons.find(b=>b.dataset.filter===state.filter.key && b.closest('.secondary-filters'));
-    setTextIfChanged(state.ui.summary, `${scope ? scope.dataset.baseLabel + ' ・ ' : ''}${visible} / ${state.items.list.length}${state.items.errorCount ? ' ・ エラー ' + state.items.errorCount : ''}${warning ? ' ・ 通信制限' : ''}`);
+    setTextIfChanged(state.ui.summary, `${scope ? scope.dataset.baseLabel + ' ・ ' : ''}${visible} / ${state.items.list.length}${state.items.errorCount ? ' ・ エラー ' + state.items.errorCount : ''}${warning ? (state.crawl.admission?' ・ 通信制限':' ・ 巡回上限') : ''}`);
     const text = `${warning}表示 ${visible} / 全体 ${state.items.list.length} / エラー ${state.items.errorCount}${reasonText ? ' / 非表示 ' + reasonText : ''}`;
     state.ui.infoPendingText = '';
     if (text !== state.ui.info.textContent) {
@@ -11052,6 +11160,7 @@ function runDomRescanOnce(reason) {
     for(const item of extractFromDocument(root,'dom',location.href))batch.push(item);
   }
   addItems(batch);
+  discoverLateLinks(roots);
   state.items.orderDirty=true;
   scheduleApplyFilterSort('source-order');
   const after = state.items.list.length;
