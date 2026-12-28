@@ -12,7 +12,7 @@ javascript:(function launchImgView(){
  * dormant acquisition paths, Safari fallbacks and acceptance tests.
  */
 const SCRIPT_NAME = 'img view b64';
-const SCRIPT_REV = '4.00.00-beta.24';
+const SCRIPT_REV = '4.00.00-beta.25';
 const IMAGE_ATTR={width:'width',height:'height',sizes:'sizes',original:'data-original',lazy:'data-lazy',data:'data-src',set:'srcset',lazySet:'data-srcset',src:'src'};
 const SOURCE_ATTR={sizes:IMAGE_ATTR.sizes,type:'type',media:'media',set:IMAGE_ATTR.set,lazySet:IMAGE_ATTR.lazySet,src:IMAGE_ATTR.src};
 const BLANK_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
@@ -179,7 +179,11 @@ const state = {
     queuePriority: new Set(),
     pageOrder: new Map(),
     articlePages:new Map(), articleMax:0, inferred:new Map(),
-    outcomes:new Map(), drops:{queue:0,routes:0,document:0,pager:0},
+    // Separate confirmed article work from speculative traversal. Only URLs
+    // persist here; controllers, responses and documents belong to the pump.
+    viewers:new Set(), pendingViewers:new Set(), pendingPages:new Set(),
+    turn:0, explored:0, explorationKeys:0, refused:[], failed:new Set(), missing:[],
+    outcomes:new Map(), drops:{viewer:0,queue:0,routes:0,document:0,pager:0},
     contentRoutes: new Map(),
     linkSlots: new Map(),
     linkEdges: new Map(),
@@ -1095,6 +1099,7 @@ function initCfg() {
     crawlConcurrent: 2,
     crawlTimeoutMs: 8000,
     crawlMaxQueue: 200,
+    crawlArticleViewers: 512,
     crawlMaxNewLinksPerDoc: 24,
     crawlPreferSameOriginOnly: true,
     sameSiteAllowHosts: [],
@@ -1193,6 +1198,9 @@ function initLogger() {
       '',
       '[crawl routes: request -> result; pending is not parsed]',
       ...Array.from(state.crawl.outcomes,([url,result])=>url+' -> '+result),
+      ...state.crawl.refused.map(row=>'refused sample '+row),
+      ...Array.from(state.crawl.pendingPages,url=>'pending page '+url),
+      ...Array.from(state.crawl.pendingViewers,url=>'pending viewer '+url),
       ...state.crawl.queue.slice(state.crawl.queueHead).map(url=>'pending '+url),
       '',
       '[hidden reason counts]',
@@ -1240,11 +1248,12 @@ function abortAll(reason) {
   state.abort.aborted = true;
   state.abort.reason = reason || 'abort';
   const c = state.crawl;
-  if(reason==='user')state.log.push?.('crawl','stop '+crawlStatus());
   c.stop = true;
+  if(reason==='user')state.log.push?.('crawl','stop '+crawlStatus());
   clearTimeout(c.timer);
   c.timer = 0;
   c.queue.length = c.queueHead = 0;
+  c.pendingPages.clear();c.pendingViewers.clear();c.viewers.clear();
   c.queueDedup.clear();
   c.queuePriority.clear();
   const failures = [];
@@ -4097,6 +4106,10 @@ function normalizeCrawlUrl(url) {
 }
 
 function crawlQueueLength() {
+  const c=state.crawl;
+  return c ? generalPending()+c.pendingViewers.size+c.pendingPages.size : 0;
+}
+function generalPending() {
   if (!state.crawl) return 0;
   const q = state.crawl.queue || [];
   const head = state.crawl.queueHead || 0;
@@ -4130,6 +4143,22 @@ function popCrawlQueue() {
   return next;
 }
 
+// Promotion transfers the reservation, not the slot/provenance. A queued
+// probe later confirmed by an article must not remain behind the probe cap.
+function queueArticleTarget(key,page,parent,index){
+  const c=state.crawl;
+  if(c.visited.has(key) || c.pendingPages.has(key))return;
+  if(!page && c.pendingViewers.has(key))return;
+  if(c.queueDedup.has(key)){
+    const pos=c.queue.indexOf(key,c.queueHead);
+    if(pos>=0){c.queue.splice(pos,1);c.queuePriority.delete(key);}
+    else if(!c.pendingViewers.delete(key))return; // accepted redirect
+  }
+  c.queueDedup.add(key);
+  recordCrawlPageOrder(key,parent,page,index);
+  (page?c.pendingPages:c.pendingViewers).add(key);
+}
+
 function enqueueCrawlLinks(urls, priority, parent) {
   if (!urls || !urls.length) return;
   const maxQ = state.cfg.crawlMaxQueue || 200;
@@ -4145,6 +4174,10 @@ function enqueueCrawlLinks(urls, priority, parent) {
     if (!clean || clean === initial || seen.has(clean)) continue;
     seen.add(clean);
     if (state.crawl.visited.has(clean)) continue;
+    if(state.crawl.viewers.has(clean)){
+      queueArticleTarget(clean,false,parent,orderIndex);
+      continue;
+    }
     if (state.crawl.queueDedup.has(clean)) {
       if (priority) {
         const pos = q.indexOf(clean, head);
@@ -4155,7 +4188,7 @@ function enqueueCrawlLinks(urls, priority, parent) {
       }
       continue;
     }
-    if (crawlQueueLength() + promoted.length >= maxQ) {
+    if (generalPending() + promoted.length >= maxQ) {
       if (!priority) {state.crawl.drops.queue++;continue;}
       let evict = q.length - 1;
       while (evict >= head && state.crawl.queuePriority.has(q[evict])) evict--;
@@ -4191,7 +4224,7 @@ function collectCrawlLinksFromDocument(doc, baseUrl, details, anchors) {
   const initialKey = normalizeCrawlUrl(location.href);
   const preferSameOrigin = !!cfg.crawlPreferSameOriginOnly;
   function allowUrl(u) {
-    if (!/^https?:$/.test(u.protocol)) return false;
+    if (!/^https?:$/.test(u.protocol) || u.username || u.password) return false;
     if (shortVideoHost(u.hostname)) return false;
     if (isImageResourceLink(u.href) || isDirectImageUrl(u.href) || isVideoUrl(u.href)) return false;
     const key = normalizeCrawlUrl(u.href);
@@ -4223,13 +4256,35 @@ function collectCrawlLinksFromDocument(doc, baseUrl, details, anchors) {
     if(kind==='page' && a.tagName!=='LINK' && !inBody && !a.closest('#entryPageNav,.article-inner-pager,.pagination,.pager'))return;
     if(a.ownerDocument===document && a.tagName==='A' && isLiveCssHidden(a))return;
     if((kind==='probe'||kind==='gallery') && a.ownerDocument===document && !String(a.textContent||'').trim() && a.querySelector('img') && Array.from(a.querySelectorAll('img')).every(img=>isLiveCssHidden(img)))return;
+    if(a.ownerDocument!==document && kind!=='page' && isOriginallyHidden(a))return;
     const wrapped=kind==='gallery' && a.tagName==='A' && wrappedImageSlot(a.querySelector('img'),page,base);
     const list=kind==='page'||wrapped?nexts:body;
     const before=list.length;
     pushCandidate(list,href);
     if(list.length===before)return;
     const key=normalizeCrawlUrl(list[list.length-1]);
-    if(routes.size>=state.cfg.crawlMaxQueue+state.cfg.crawlBoostLimit && !routes.has(key)){state.crawl.drops.routes++;list.pop();return;}
+    const c=state.crawl;
+    // Explicit body viewer, not a probe, pager or viewer continuation.
+    // On numbered lite albums the path itself identifies the parent.
+    const source=currentKey===initialKey || c.articlePages.has(currentKey);
+    if(kind==='gallery' && source && parentKind==='page' && routes.get(key)!=='page'){
+      const path=new URL(key).pathname;
+      const album=/^(.*)\/lite\/article\/(\d+)\/image\//.exec(path);
+      if(album && isLivedoorArticle(page) && new URL(page).pathname!==album[1]+'/archives/'+album[2]+'.html'){
+        list.pop();return;
+      }
+      if(!c.viewers.has(key)){
+        if(c.viewers.size>=cfg.crawlArticleViewers || key.length>4096){
+          c.drops.viewer++;
+          if(c.refused.length<8)c.refused.push((key.length>4096?'URL length':'viewer cap')+' '+key.slice(0,512));
+          list.pop();return;
+        }
+        c.viewers.add(key);
+      }
+    }else if(!routes.has(key)){
+      if(c.explorationKeys>=cfg.crawlMaxQueue+cfg.crawlBoostLimit){c.drops.routes++;list.pop();return;}
+      c.explorationKeys++;
+    }
     const old=routes.get(key);
     if(old==='page' && kind!=='page')return;
     const route=kind==='page'?(parentKind==='page'?'page':'gallery'):kind;
@@ -4239,7 +4294,6 @@ function collectCrawlLinksFromDocument(doc, baseUrl, details, anchors) {
     } else if (kind==='page') recordLinkEdge(currentKey,key,1);
     else recordLinkSlot(key,currentKey,a,orderCache);
     if(inBody)bodyKeys.add(key);
-    if(wrapped && details) details.wrappedViewerCount=(details.wrappedViewerCount||0)+1;
   });
   if(details)details.priorityLinks=nexts.slice();
   const merged = nexts.concat(body, out);
@@ -4305,7 +4359,7 @@ function buildPagerPlan(baseUrl, doc) {
     const href = a.getAttribute('href');
     if (!href) return;
     let u;
-    try { u = new URL(href, baseUrl); } catch (e) { return; }
+    try { u = new URL(normalizeCrawlCandidateUrl(href, baseUrl)); } catch (e) { return; }
     if ((u.origin + u.pathname) !== baseKey) return;
     const p = u.searchParams.get('p');
     const page = u.searchParams.get('page');
@@ -4326,7 +4380,7 @@ function buildPagerPlan(baseUrl, doc) {
     if (numericMax >= 2 && !el.matches('.page-current, .article-inner-pager')) {
       const linkedHere = Array.from(el.querySelectorAll('a[href]')).some(function(a) {
         try {
-          const u = new URL(a.getAttribute('href'), baseUrl);
+          const u = new URL(normalizeCrawlCandidateUrl(a.getAttribute('href'),baseUrl));
           return u.origin + u.pathname === baseKey && (u.searchParams.has('p') || u.searchParams.has('page'));
         } catch (e) { return false; }
       });
@@ -4576,7 +4630,12 @@ function logIncomplete(job, result) {
 // Retain limits for the shared transport only.
 const RESPONSIVE_CSS_MAX=8,RESPONSIVE_CSS_TOTAL=1572864;
 function qualifyImageViewer(doc,page,kind) {
-  const root=doc.querySelector('main,article,[role="main"],#main,#content,.content')||doc.body;
+  // A numbered album page may carry thumbnails even for neighbouring
+  // articles. Its named full-image region, not the outer .content, is the
+  // positive evidence for the requested slot. Never chase its album nav.
+  const album=/\/lite\/article\/\d+\/image\/\d+\/?$/.test(new URL(page).pathname)
+    && doc.querySelector('.plugin-image_album_largeimg');
+  const root=album || doc.querySelector('main,article,[role="main"],#main,#content,.content')||doc.body;
   if(!root)return null;
   const base=getMediaDocumentBase(doc,page);
   const hiddenCache=new WeakMap();
@@ -4620,7 +4679,7 @@ async function crawlFetch(url) {
     const before=state.items.list.length,tally={accepted:0};
     addItems(items,tally);
     const added=state.items.list.length-before;
-    job.accepted=true;
+    job.accepted=true;job.hasMedia=tally.accepted>0;
     job.outcome=kind+' candidates='+items.length+' added='+added+' merged='+(tally.accepted-added)+' excluded='+(items.length-tally.accepted);
     return job.outcome;
   }
@@ -4634,7 +4693,8 @@ async function crawlFetch(url) {
     perfGauge('crawl.inFlight', state.crawl.inFlight);
     updateProgress('net', token);
     if (crawlStopped()) return;
-    const res = await fetchOwned(job, {signal:controller.signal, credentials:'same-origin'}, 'html');
+    const res = await fetchOwned(job, {signal:controller.signal, credentials:'same-origin',
+      mode:state.cfg.crawlPreferSameOriginOnly?'same-origin':'cors'}, 'html');
     if (crawlStopped()) return;
     if (!res.ok) { logIncomplete(job,{kind:'http',reason:res.status}); return; }
     const responseUrl = res.url || url;
@@ -4693,9 +4753,10 @@ async function crawlFetch(url) {
     if(article)state.log.push('crawl','parsed '+computePageLabel(url)+' -> '+summary+' redirect='+(url!==responseUrl));
     if (crawlStopped()) return;
     if(article)extendArticlePlan(doc,responseUrl);
-    enqueueDescendants(doc,responseUrl,article);
+    if(!viewerRoot?.matches('.plugin-image_album_largeimg'))enqueueDescendants(doc,responseUrl,article);
     updateProgress('crawl', token);
   } catch (e) {
+    job.accepted=false;
     job.outcome=controller.signal.aborted?'aborted':'fetch error';
     if (controller.signal && controller.signal.aborted) perfCount('crawl.request.abort');
     else perfCount('crawl.request.error');
@@ -4703,6 +4764,7 @@ async function crawlFetch(url) {
   } finally {
     // A redirect that failed validation must not poison a later real link.
     if(job.alias && job.accepted && (!c.contentRoutes.has(job.alias) || c.contentRoutes.get(job.alias)===c.contentRoutes.get(routeKey)))c.queueDedup.add(job.alias);
+    if(!job.accepted || (requestedRoute!=='page' && !job.hasMedia))c.failed.add(url);
     c.outcomes.set(url,requestedRoute+' '+(job.outcome||'aborted')+(job.alias?' final='+job.alias:''));
     try { await releaseBody(job); }
     finally {
@@ -4741,15 +4803,15 @@ function enqueueArticlePlan(plan,parent){
     const c=state.crawl, guess=c.inferred.get(n);
     c.inferred.delete(n);
     // Supersede unstarted guesses without spending a second reservation.
-    const pos=c.queue.indexOf(guess,c.queueHead);
-    if(pos>=0){
-      c.queue.splice(pos,1);c.queueDedup.delete(guess);c.queuePriority.delete(guess);
-      c.pageOrder.delete(guess);
-    }
-    state.log.push('crawl','explicit P'+n+(pos>=0?' replaces pending guess':' after guess'));
+    const removed=c.pendingPages.delete(guess);
+    if(removed){c.queueDedup.delete(guess);c.pageOrder.delete(guess);}
+    state.log.push('crawl','explicit P'+n+(removed?' replaces pending guess':' after guess'));
   }
-  for(const url of plan.urls)state.crawl.contentRoutes.set(normalizeCrawlUrl(url),'page');
-  enqueueCrawlLinks(plan.urls,true,parent);
+  plan.urls.forEach((url,i)=>{
+    const key=normalizeCrawlUrl(url);
+    state.crawl.contentRoutes.set(key,'page');
+    queueArticleTarget(key,true,parent,i);
+  });
 }
 
 function extendArticlePlan(doc,page){
@@ -4768,17 +4830,21 @@ function enqueueDescendants(doc,page,article,anchors){
     if(article && c.contentRoutes.get(key)==='page')continue;
     // Slot/source evidence was recorded even for repeated destinations.
     if(c.visited.has(key))continue;
-    if(!c.queueDedup.has(key) && ++fresh>state.cfg.crawlMaxNewLinksPerDoc){c.drops.document++;continue;}
+    if(!c.viewers.has(key) && !c.queueDedup.has(key) && ++fresh>state.cfg.crawlMaxNewLinksPerDoc){c.drops.document++;continue;}
     (!article && priority.has(key)?urgent:normal).push(url);
   }
   enqueueCrawlLinks(urgent,true,page);
   enqueueCrawlLinks(normal,false,page);
 }
 
+function partialCrawl(){
+  const c=state.crawl;
+  return c.failed.size || c.missing.length || Object.values(c.drops).some(Boolean);
+}
 function crawlStatus(){
   const c=state.crawl, left=crawlQueueLength();
-  const phase=c.stop?'stopped':!c.done?'running':left && c.admission?'blocked':left?'limit':'drained';
-  return phase+' pending='+left+' active='+c.inFlight+' reserved='+c.visited.size+' limit='+c.limit+' drops='+JSON.stringify(c.drops);
+  const phase=c.stop?'stopped':!c.done?'running':c.admission?'blocked':left?'limit':partialCrawl()?'partial':'drained';
+  return phase+' pending='+left+' active='+c.inFlight+' reserved='+c.visited.size+' general='+c.explored+'/'+c.limit+' viewers='+c.viewers.size+' failed='+c.failed.size+' drops='+JSON.stringify(c.drops);
 }
 
 // The same live generation can receive new body links after the first
@@ -4808,9 +4874,6 @@ function discoverLateLinks(roots){
   }
   enqueueDescendants(document,location.href,c.mode==='pager',anchors);
   if(!crawlQueueLength())return;
-  if(c.done && c.visited.size>=Math.max(c.limit,state.cfg.crawlBoostLimit)){
-    state.log.push('crawl','late '+crawlStatus());updateInfo();return;
-  }
   c.done=false;
   state.ui.stopBtn?.classList.add('danger');
   state.log.push('crawl','late '+crawlStatus());
@@ -4836,6 +4899,11 @@ async function startCrawl() {
   state.crawl.queuePriority.clear();
   state.crawl.pageOrder.clear();
   if (!state.cfg.crawlBootstrapReuse) {
+    state.crawl.viewers.clear();
+    state.crawl.drops.viewer=0;
+    state.crawl.refused.length=0;
+    state.crawl.drops.routes=0;
+    state.crawl.explorationKeys=0;
     state.crawl.contentRoutes.clear();
     state.crawl.linkSlots.clear();
     state.crawl.linkEdges.clear();
@@ -4844,7 +4912,6 @@ async function startCrawl() {
   state.crawl.mode = '';
   state.crawl.pagerBase = '';
   state.crawl.pagerParam = '';
-  let wrappedViewerCount=0;
   const bootstrap = state.cfg.crawlBootstrapReuse && state.crawl.bootstrap
     ? state.crawl.bootstrap
     : null;
@@ -4854,23 +4921,17 @@ async function startCrawl() {
     beginArticle(plan);
     const details={};
     const links=collectCrawlLinks(document,location.href,details);
-    wrappedViewerCount=details.wrappedViewerCount||0;
     enqueueCrawlLinks(links.filter(u=>state.crawl.contentRoutes.get(normalizeCrawlUrl(u))!=='page'));
   } else {
     const details = {};
     const links = bootstrap ? bootstrap.links : collectCrawlLinks(document, location.href, details);
     const priority = bootstrap ? bootstrap.priorityLinks : details.priorityLinks;
-    wrappedViewerCount=details.wrappedViewerCount||0;
     enqueueCrawlLinks(priority || [], true);
     enqueueCrawlLinks(links);
   }
   state.crawl.limit = state.cfg.crawlBaseLimit + (state.crawl.allowUserBoost ? state.cfg.crawlBoost : 0);
-  if (state.crawl.mode === 'pager') {
-    state.crawl.limit = Math.max(state.crawl.limit, crawlQueueLength() + 2);
-  }
-  state.crawl.limit=Math.max(state.crawl.limit,Math.min(wrappedViewerCount,state.cfg.crawlBoostLimit));
   perfGauge('crawl.queue', crawlQueueLength());
-  state.log.push('crawl', 'start mode=' + (state.crawl.mode || 'normal') + ' queue=' + crawlQueueLength() + ' limit=' + state.crawl.limit + ' visited=' + state.crawl.visited.size + ' inFlight=' + state.crawl.inFlight + ' errors=' + state.items.errorCount);
+  state.log.push('crawl', 'start mode=' + (state.crawl.mode || 'normal') + ' queue=' + crawlQueueLength() + ' generalLimit=' + state.crawl.limit + ' visited=' + state.crawl.visited.size + ' inFlight=' + state.crawl.inFlight + ' errors=' + state.items.errorCount);
   if (state.crawl.timer) clearTimeout(state.crawl.timer);
   state.crawl.timer = setTimeout(function() { state.crawl.timer = 0; pumpCrawl(); }, 0);
 }
@@ -4878,36 +4939,46 @@ async function startCrawl() {
 function pumpCrawl() {
   try { pumpStep(); } catch (e) { disposeRun('pump', e); }
 }
+// Rotate among nonempty lanes. A long gallery cannot starve pages or a
+// valid continuation. General exploration alone spends the boost budget.
+function nextLane(){
+  const c=state.crawl;
+  for(let i=0;i<3;i++){
+    const lane=(c.turn+i)%3;
+    if(lane===0 && c.pendingPages.size)return lane;
+    if(lane===1 && c.pendingViewers.size)return lane;
+    if(lane===2 && generalPending()){
+      if(c.explored>=c.limit && (c.articleMax || c.linkSlots.size))c.limit=Math.max(c.limit,state.cfg.crawlBoostLimit);
+      if(c.explored<c.limit)return lane;
+    }
+  }
+  return -1;
+}
 function pumpStep() {
   if (!isRunCurrent()) {
     maybeFinalize();
     return;
   }
+  const c=state.crawl;
   let blocked = false;
-  while (!state.crawl.stop && state.crawl.inFlight < state.cfg.crawlConcurrent && crawlQueueLength()) {
-    if (state.crawl.visited.size >= state.crawl.limit) {
-      // Rich pages can reach htmlMinItems on direct media alone. That
-      // threshold says nothing about unvisited viewer or pager targets.
-      const c=state.crawl;
-      if(c.limit>=state.cfg.crawlBoostLimit || (!c.articleMax && !c.linkSlots.size))break;
-      c.limit=state.cfg.crawlBoostLimit;
-      state.log.push('crawl','coverage extension '+crawlStatus());
-    }
-    // Let an active application job repump. Never wait on detached debt.
-    if (!capacity('html',false,!state.crawl.inFlight)) { blocked = true; break; }
-    const url = popCrawlQueue();
-    if (!url) continue;
-    if (state.crawl.visited.has(url)) continue;
-    // Unique reservation consumes plan capacity even on failure. This limit
-    // is the current plan (including pager expansion), not an absolute cap.
-    state.crawl.visited.add(url);
+  while (!c.stop && c.inFlight < state.cfg.crawlConcurrent) {
+    const lane=nextLane();
+    if(lane<0)break;
+    if (!capacity('html',false,!c.inFlight)) { blocked = true; break; }
+    const pending=lane===0?c.pendingPages:lane===1?c.pendingViewers:null;
+    const url=pending?pending.values().next().value:popCrawlQueue();
+    if(pending)pending.delete(url);
+    c.turn=(lane+1)%3;
+    if (!url || c.visited.has(url))continue;
+    if(!pending)c.explored++;
+    c.visited.add(url);
     crawlFetch(url).then(pumpCrawl, e => {
       disposeRun('request', e);
       maybeFinalize();
     });
   }
   if (state.crawl.stop) return;
-  if (!blocked && !state.crawl.boostedAuto && state.crawl.visited.size >= state.cfg.crawlBaseLimit) {
+  if (!blocked && !state.crawl.boostedAuto && c.explored >= state.cfg.crawlBaseLimit) {
     const mediaCount = countMediaCandidates();
     if (mediaCount < state.cfg.htmlMinItems) {
       const nextLimit = Math.min(state.cfg.crawlBaseLimit + state.cfg.crawlBoost, state.cfg.crawlBoostLimit || state.cfg.crawlBaseLimit);
@@ -4919,17 +4990,18 @@ function pumpStep() {
       }
     }
   }
-  if (state.crawl.inFlight === 0 && !state.crawl.cssPending && (blocked || crawlQueueLength() === 0 || state.crawl.visited.size >= state.crawl.limit)) {
+  if (state.crawl.inFlight === 0 && !state.crawl.cssPending && (blocked || nextLane()<0)) {
     state.crawl.done = true;
     if(state.crawl.articleMax){
       const parsed=new Set(state.crawl.articlePages.values()),missing=[];
       for(let n=1;n<=state.crawl.articleMax;n++)if(!parsed.has(n))missing.push(n);
+      c.missing=missing;
       state.log.push('crawl','not parsed='+ (missing.join(',')||'none'));
     }
     if (state.ui.stopBtn) state.ui.stopBtn.classList.remove('danger');
-    if(crawlQueueLength())updateInfo();
+    updateInfo();
     updateProgress('idle', 'done');
-    state.log.push('crawl', 'done reserved=' + state.crawl.visited.size + ' submitted=' + state.crawl.submitted + ' cssSubmitted=' + state.crawl.cssSubmitted + ' inFlight=' + state.crawl.inFlight + ' limit=' + state.crawl.limit + ' errors=' + state.items.errorCount+' '+crawlStatus());
+    state.log.push('crawl', 'idle reserved=' + state.crawl.visited.size + ' submitted=' + state.crawl.submitted + ' cssSubmitted=' + state.crawl.cssSubmitted + ' inFlight=' + state.crawl.inFlight + ' generalLimit=' + state.crawl.limit + ' errors=' + state.items.errorCount+' '+crawlStatus());
     maybeFinalize();
   }
 }
@@ -4939,7 +5011,7 @@ function boostCrawl(reason) {
   state.crawl.allowUserBoost = true;
   state.crawl.limit = Math.max(state.crawl.limit, state.cfg.crawlBaseLimit + state.cfg.crawlBoost);
   state.log.push('boost', reason || 'user');
-  if (state.crawl.started && !state.crawl.stop && !state.abort.aborted && crawlQueueLength() && state.crawl.visited.size < state.crawl.limit) {
+  if (state.crawl.started && !state.crawl.stop && !state.abort.aborted && crawlQueueLength() && nextLane()>=0) {
     state.crawl.done = false;
     pumpCrawl();
   }
@@ -10439,9 +10511,9 @@ function updateInfo() {
     const visible = stats.visible;
     const reasonText = formatHideReasonCounts(stats.counts, 4);
     const pending=state.crawl.done && !state.crawl.stop && crawlQueueLength();
-    const warning = state.crawl.admission ? `通信受付制限あり (${state.crawl.admission}) / ` : pending ? `巡回上限・残り${pending} / ` : '';
+    const warning = state.crawl.admission ? `通信受付制限あり (${state.crawl.admission}) / ` : pending ? `巡回上限・残り${pending} / ` : state.crawl.done && !state.crawl.stop && partialCrawl() ? `巡回一部未確認（失敗・対象外 ${state.crawl.failed.size} / 欠番 ${state.crawl.missing.length} / 制限 ${Object.values(state.crawl.drops).reduce((a,b)=>a+b,0)}） / ` : '';
     const scope = state.ui.filterButtons.find(b=>b.dataset.filter===state.filter.key && b.closest('.secondary-filters'));
-    setTextIfChanged(state.ui.summary, `${scope ? scope.dataset.baseLabel + ' ・ ' : ''}${visible} / ${state.items.list.length}${state.items.errorCount ? ' ・ エラー ' + state.items.errorCount : ''}${warning ? (state.crawl.admission?' ・ 通信制限':' ・ 巡回上限') : ''}`);
+    setTextIfChanged(state.ui.summary, `${scope ? scope.dataset.baseLabel + ' ・ ' : ''}${visible} / ${state.items.list.length}${state.items.errorCount ? ' ・ エラー ' + state.items.errorCount : ''}${warning ? (state.crawl.admission?' ・ 通信制限':pending?' ・ 巡回上限':' ・ 一部未確認') : ''}`);
     const text = `${warning}表示 ${visible} / 全体 ${state.items.list.length} / エラー ${state.items.errorCount}${reasonText ? ' / 非表示 ' + reasonText : ''}`;
     state.ui.infoPendingText = '';
     if (text !== state.ui.info.textContent) {
@@ -11364,7 +11436,8 @@ function maybeFinalize() {
   if (finalizeOnce || state.initialPending || !c.done) return;
   if (state.ending && !state.ending.cleaned) return;
   const detail = {items:state.items.list.length, errors:state.items.errorCount,
-    reason:state.ending?.reason || state.abort.reason || c.admission || 'complete'};
+    reason:state.ending?.reason || state.abort.reason || c.admission ||
+      (crawlQueueLength()?'crawl-limit':partialCrawl()?'crawl-partial':'complete')};
   if (state.ending?.failed) detail.message = state.ending.message;
   finalize(state.ending?.failed ? 'error' : 'ok', detail);
 }
@@ -11453,6 +11526,7 @@ async function main() {
       }, delay);
     } else {
       state.crawl.done = true;
+      if(partialCrawl())updateInfo();
       updateProgress('idle', 'ready');
       maybeFinalize();
     }
