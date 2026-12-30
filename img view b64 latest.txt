@@ -12,7 +12,7 @@ javascript:(function launchImgView(){
  * dormant acquisition paths, Safari fallbacks and acceptance tests.
  */
 const SCRIPT_NAME = 'img view b64';
-const SCRIPT_REV = '4.00.00-beta.26';
+const SCRIPT_REV = '4.00.00-beta.27';
 const IMAGE_ATTR={width:'width',height:'height',sizes:'sizes',original:'data-original',lazy:'data-lazy',data:'data-src',set:'srcset',lazySet:'data-srcset',src:'src'};
 const SOURCE_ATTR={sizes:IMAGE_ATTR.sizes,type:'type',media:'media',set:IMAGE_ATTR.set,lazySet:IMAGE_ATTR.lazySet,src:IMAGE_ATTR.src};
 const BLANK_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
@@ -6798,6 +6798,7 @@ function initThumbLoader() {
   };
 
   const onScroll = function() {
+    if(state.lb.returnRequest?.band && root.scrollTop!==vg.lastTop)state.lb.returnRequest.band=null;
     markScrollPause();vgSchedule();
     scheduleScrollEndScan();
   };
@@ -6875,9 +6876,39 @@ function pushThumbQueue(item, priority) {
   perfGauge('thumb.queue', thumbQueueLength());
 }
 
+// A distant LB return is an explicit destination, unlike a large scroll
+// delta. Consume only live priority tickets, without changing FIFO order
+// for the rest. Bound the preference to the original measured window
+// and one preceding justified row (which can wrap into its upper edge).
+function popReturnTicket(slot){
+  const request=state.lb.returnRequest, band=request.band, g=state.ui.grid;
+  if(request.run!==state.runToken || request.token!==state.lb.__token || state.lb.open ||
+     vg.touches.size || vg.key!==band.key ||
+     g.scrollTop!==vg.lastTop || g.clientHeight!==band.height || g.clientWidth!==band.width){
+    request.band=null;return;
+  }
+  const take=i=>{
+    const it=vg.visible[i];
+    if(it.__listUpgradePreview || !it.__thumbQueuedPri || !slot.queued.has(it.id) || !vgPop(it.__ticket))return;
+    const pos=slot.queuePri.indexOf(it.__ticket,slot.queuePriHead);
+    if(pos<0)return;
+    if(pos===slot.queuePriHead)slot.queuePriHead++;else slot.queuePri.splice(pos,1);
+    return it;
+  };
+  let it;
+  while(!it && band.next<=band.last)it=take(band.next++);
+  while(!it && band.prev>=band.first)it=take(band.prev--);
+  if(band.prev<band.first && band.next>band.last)request.band=null;
+  return it;
+}
+
 function popThumbQueue() {
   if (!state.thumb) return null;
   let item = null;
+  if(state.lb.returnRequest?.band){
+    item=popReturnTicket(state.thumb);
+    if(item){perfCount('thumb.pop.priority');perfGauge('thumb.queue',thumbQueueLength());return item;}
+  }
   while (state.thumb.queuePriHead < state.thumb.queuePri.length) {
     item = vgPop(state.thumb.queuePri[state.thumb.queuePriHead++]);
     if (item) break;
@@ -6983,6 +7014,7 @@ function thumbPump(ranked) {
       }
       startThumbLoad(item);
     }
+    if(state.lb.returnRequest?.band && !state.thumb.queued.size)state.lb.returnRequest.band=null;
     return;
   }
 
@@ -7598,6 +7630,7 @@ function vgBind(g){
   document.addEventListener('visibilitychange',warmVisibility);
   g.style.overflowAnchor='none';
   const touch=e=>{
+    if(state.lb.returnRequest)state.lb.returnRequest.band=null;
     for(const t of e.changedTouches){
       if(e.type==='touchstart')vg.touches.set(t.identifier,t.target.closest?.('.card'));
       else vg.touches.delete(t.identifier);
@@ -7611,6 +7644,7 @@ function vgBind(g){
     vg.ro=new ResizeObserver(vgSchedule);vg.ro.observe(g);
   }
   vg.stop=()=>{
+    if(state.lb.returnRequest)state.lb.returnRequest.band=null;
     document.removeEventListener('visibilitychange',warmVisibility);warmClear();
     for(const name of events)g.removeEventListener(name,touch,true);
     g.removeEventListener('focusout',vgSchedule);
@@ -7622,6 +7656,7 @@ function vgPinned(card){
     Array.from(vg.touches.values()).includes(card) || card.__tracking;
 }
 function vgPublish(){
+  if(state.lb.returnRequest)state.lb.returnRequest.band=null;
   vg.visible=vg.order.filter(it=>r5Phase.get(it)==='published' && !getHideReasonCode(it,true));
   vg.dirty=true;vgLayout();
 }
@@ -7694,9 +7729,10 @@ function vgAnchor(boxes,top,height,sticky){
   });
   return best;
 }
-function vgLayout(jump){
+function vgLayout(jump,returnRequest){
   const g=state.ui.grid;
   if(!g || !g.isConnected || state.ui.disposed || !ownsRun() || !g.clientWidth)return;
+  if(state.lb.returnRequest?.band && g.scrollTop!==vg.lastTop)state.lb.returnRequest.band=null;
   const top=g.scrollTop,height=g.clientHeight,logicalTop=top<=0 ? 0 : Math.max(0,top+vg.delta);
   // At the origin the anchor is the page boundary, not whichever item
   // happened to publish first. Read the live position (scroll events lag);
@@ -7832,7 +7868,18 @@ function vgLayout(jump){
       ranked.push({it,score});
     }
   }
+  if(returnRequest && target && !moving && !masonry && !state.env.isIPhone && !state.env.isIPad && height &&
+     goal>height && goal+2*height<vg.extent && Math.abs(goal-top)>2*height && returnRequest===state.lb.returnRequest && returnRequest.id===jump){
+    const next=indices.find(i=>vg.boxes[i].it.__thumbInView);
+    if(next>0){
+      let first=next-1,last=next;
+      while(first && !vg.boxes[first].start)first--;
+      while(last+1<vg.boxes.length && vg.boxes[last+1].it.__thumbInView)last++;
+      returnRequest.band={key,width,height,next,last,prev:next-1,first};
+    }
+  }
   if(moving || thumbPriorityQueueLength())thumbPump(ranked);
+  if(state.lb.returnRequest?.band && !state.thumb.queued.size)state.lb.returnRequest.band=null;
 }
 function vgTicket(it){
   const t={it,view:it.__mount,run:state.runToken,serial:++vg.serial};it.__ticket=t;return t;
@@ -8821,6 +8868,7 @@ function clearLightboxFrame() {
 }
 
 function resetLightboxLoad(reason) {
+  if(state.lb.returnRequest)state.lb.returnRequest.band=null;
   const ctx = state.lb ? state.lb.__ctx : null;
   if (ctx && typeof ctx.abort === 'function') {
     try { ctx.abort(reason || 'reset'); } catch (e) {}
@@ -9592,7 +9640,7 @@ function closeLightbox() {
   const eligible=id && r7LogicalItems().some(it=>it.id===id);
   const request={id:eligible?id:null,run:closeRun,token:closeToken};
   state.lb.returnRequest=request;
-  if(eligible)vgLayout(id);
+  if(eligible)vgLayout(id,request);
   requestAnimationFrame(function(){
     if(vg.touches.size || !ownsRun() || state.ui.disposed || state.lb.open || state.runToken!==request.run || state.lb.__token!==request.token || state.lb.returnRequest!==request)return;
     if(request.id)vgLayout(request.id);
